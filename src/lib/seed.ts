@@ -1,4 +1,4 @@
-﻿import { Team, Player, Match, TrainingSession, AttendanceRecord, UserProfile, MatchPlayerRecord } from '@/types';
+import { Team, Player, Match, TrainingSession, AttendanceRecord, UserProfile, MatchPlayerRecord } from '@/types';
 
 export const SEED_USERS: UserProfile[] = [
   {
@@ -149,12 +149,12 @@ export function getInitialSeedData() {
 
   const players: Player[] = [...playersPrec, ...playersDebuA];
 
-  // Generación de sesiones de martes y jueves desde 01/09/2026 hasta 26/11/2026
+  // Generación de sesiones de martes y jueves desde 01/09/2026 hasta 30/06/2027
   const sessions: TrainingSession[] = [];
   const attendance: AttendanceRecord[] = [];
 
   const startDate = new Date('2026-09-01T12:00:00Z');
-  const endDate = new Date('2026-11-26T12:00:00Z');
+  const endDate = new Date('2027-06-30T12:00:00Z');
 
   for (let d = new Date(startDate); d <= endDate; d.setDate(d.getDate() + 1)) {
     const day = d.getDay();
@@ -204,7 +204,7 @@ export function getInitialSeedData() {
     { round: 5, date: '2026-10-31', rival: 'C.D. Manuel Rubio "B"', isHome: true, scoreMareo: 6, scoreRival: 1, status: 'finished', generalNote: 'Victoria 6-1.' },
     { round: 6, date: '2026-11-07', rival: 'C.D. Gijón Perchera F.S. "A"', isHome: false, scoreMareo: 3, scoreRival: 0, status: 'finished', generalNote: 'Victoria a domicilio 0-3.' },
     { round: 7, date: '2026-11-14', rival: 'Codema "C"', isHome: true, scoreMareo: 3, scoreRival: 2, status: 'finished', generalNote: 'Victoria 3-2.' },
-    { round: 8, date: '2026-11-21', rival: 'Asunción C.F. "C"', isHome: false, status: 'scheduled' },
+    { round: 8, date: '2026-11-21', rival: 'Asunción C.F. "C"', isHome: false, status: 'finished', generalNote: 'Minutaje oficial completado.' },
     { round: 9, date: '2026-11-28', rival: 'Asunción C.F. "F"', isHome: true, status: 'scheduled' },
     { round: 10, date: '2026-12-05', rival: 'Cimadevilla C.F. "A"', isHome: false, status: 'scheduled' },
     { round: 11, date: '2026-12-12', rival: 'Fabril C.D. "B"', isHome: true, status: 'scheduled' },
@@ -256,6 +256,21 @@ export function getInitialSeedData() {
       records['p-8'] = { playerId: 'p-8', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
       records['p-9'] = { playerId: 'p-9', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
       records['p-10'] = { playerId: 'p-10', status: 'J', isStarter: false, minutes: 11, source: 'manual' };
+      records['p-11'] = { playerId: 'p-11', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
+    }
+
+    if (m.round === 8) {
+      // Partido Pre C vs Asunción C (50 min totales)
+      records['p-1'] = { playerId: 'p-1', status: 'J', isStarter: true, minutes: 50, source: 'manual' };
+      records['p-2'] = { playerId: 'p-2', status: 'J', isStarter: true, minutes: 50, source: 'manual' };
+      records['p-3'] = { playerId: 'p-3', status: 'J', isStarter: false, minutes: 21, source: 'manual' }; // Pepe (José Díaz)
+      records['p-4'] = { playerId: 'p-4', status: 'J', isStarter: true, minutes: 30, source: 'manual' };
+      records['p-5'] = { playerId: 'p-5', status: 'J', isStarter: true, minutes: 25, source: 'manual' };
+      records['p-6'] = { playerId: 'p-6', status: 'J', isStarter: true, minutes: 34, source: 'manual' };
+      records['p-7'] = { playerId: 'p-7', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
+      records['p-8'] = { playerId: 'p-8', status: 'J', isStarter: false, minutes: 24, source: 'manual' };
+      records['p-9'] = { playerId: 'p-9', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
+      records['p-10'] = { playerId: 'p-10', status: 'J', isStarter: false, minutes: 16, source: 'manual' };
       records['p-11'] = { playerId: 'p-11', status: 'X', isStarter: false, minutes: 0, source: 'manual' };
     }
 

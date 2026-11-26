@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import {
   Team,
@@ -15,7 +15,7 @@ import {
   UserPermissions,
 } from '@/types';
 import { getInitialSeedData, SEED_USERS } from './seed';
-import { assertPermission, DEFAULT_DELEGATE_PERMISSIONS } from './permissions';
+import { hasPermission, assertPermission, DEFAULT_DELEGATE_PERMISSIONS } from './permissions';
 import { filterAttendanceForTeam } from './attendance';
 import { getLinkedPlayerId } from './statsPolicy';
 import { supabase } from './supabase';
@@ -304,7 +304,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v10_deba_20_min_halves';
+  const STORE_VERSION = 'cronomister_v11_asuncion_c_and_live_match_sync';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -362,7 +362,7 @@ export function initStore() {
       prevMatches.forEach((pm) => {
         const seedIndex = mergedMatches.findIndex((m) => m.id === pm.id);
         if (seedIndex !== -1) {
-          const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 7;
+          const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 8;
           if (!isPrecOldSeed && Object.keys(pm.records || {}).length > 0) {
             mergedMatches[seedIndex].records = pm.records;
             mergedMatches[seedIndex].status = pm.status;
@@ -398,13 +398,26 @@ export function initStore() {
         return { ...existing, settings: updatedSettings };
       });
 
+      // Ampliar calendario de sesiones de entrenamiento hasta fin de temporada (junio 2027)
+      const prevSessions = getFromStorage<TrainingSession[]>(STORAGE_KEYS.SESSIONS, []);
+      const existingSessionIds = new Set(prevSessions.map((s) => s.id));
+      const newSessions = seed.sessions.filter((s) => !existingSessionIds.has(s.id));
+      const mergedSessions = newSessions.length > 0
+        ? [...prevSessions, ...newSessions].sort((a, b) => a.date.localeCompare(b.date))
+        : prevSessions;
+
       localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(mergedMatches));
       localStorage.setItem(STORAGE_KEYS.PLAYERS, JSON.stringify(mergedPlayers));
       localStorage.setItem(STORAGE_KEYS.TEAMS, JSON.stringify(mergedTeams));
+      localStorage.setItem(STORAGE_KEYS.SESSIONS, JSON.stringify(mergedSessions));
 
-      // Sincronizar la duración y la plantilla de Debutantes A con Supabase.
+      // Sincronizar cambios con Supabase
       scheduleCloudSync(STORAGE_KEYS.TEAMS);
       scheduleCloudSync(STORAGE_KEYS.PLAYERS);
+      scheduleCloudSync(STORAGE_KEYS.MATCHES);
+      if (newSessions.length > 0) {
+        scheduleCloudSync(STORAGE_KEYS.SESSIONS);
+      }
     }
 
     localStorage.setItem('cronomister_store_version', STORE_VERSION);
@@ -442,6 +455,37 @@ export function initStore() {
     }
   } catch (err) {
     console.warn('[initStore] Error sincronizando J7 Codema:', err);
+  }
+
+  // Asegurar que el partido de J8 vs Asunción C.F. "C" figure con el resultado oficial y minutaje oficial
+  try {
+    const rawMatches = localStorage.getItem(STORAGE_KEYS.MATCHES);
+    if (rawMatches) {
+      const currentMatches: Match[] = JSON.parse(rawMatches);
+      const seedAsuncion = getInitialSeedData().matches.find((m) => m.id === 'm-prec-8');
+      let matchFixed = false;
+      const fixed = currentMatches.map((m) => {
+        if (
+          (m.id === 'm-prec-8' || (m.round === 8 && m.rival.toLowerCase().includes('asunción'))) &&
+          (m.status !== 'finished' || !m.records || Object.keys(m.records).length === 0)
+        ) {
+          matchFixed = true;
+          return {
+            ...m,
+            status: 'finished' as const,
+            generalNote: m.generalNote || 'Minutaje oficial completado.',
+            records: seedAsuncion?.records || m.records,
+          };
+        }
+        return m;
+      });
+      if (matchFixed) {
+        localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(fixed));
+        scheduleCloudSync(STORAGE_KEYS.MATCHES);
+      }
+    }
+  } catch (err) {
+    console.warn('[initStore] Error sincronizando J8 Asunción:', err);
   }
 
   // Escuchar cambios de otras pestañas
@@ -1366,7 +1410,7 @@ export function updateMatchRosterManual(
 }
 
 // Bloqueo de partido (Match Lock)
-export function acquireMatchLock(matchId: string): { success: boolean; holderName?: string } {
+export function acquireMatchLock(matchId: string, force = false): { success: boolean; holderName?: string } {
   const user = getCurrentUser();
   const all = getFromStorage<Match[]>(STORAGE_KEYS.MATCHES, []);
   const match = all.find((m) => m.id === matchId);
@@ -1378,9 +1422,10 @@ export function acquireMatchLock(matchId: string): { success: boolean; holderNam
   if (match.lockedByUserId && match.lockedByUserId !== user.id) {
     const lockedAtTime = match.lockedAt ? new Date(match.lockedAt).getTime() : 0;
     const isLockActive = now - lockedAtTime < lockExpiresMs;
+    const canControl = user.role === 'admin' || hasPermission(user, match.teamId, 'control_match');
 
-    // Si el usuario es admin, puede forzar la toma de control
-    if (isLockActive && user.role !== 'admin') {
+    // Si el bloqueo está activo y el usuario no solicita forzarlo ni tiene permisos
+    if (isLockActive && !force && !canControl) {
       return { success: false, holderName: match.lockedByUserName || 'otro delegado' };
     }
   }

@@ -1,4 +1,4 @@
-﻿export type UserRole = 'admin' | 'delegate';
+export type UserRole = 'admin' | 'delegate';
 export type UserStatus = 'active' | 'invited' | 'disabled';
 
 export type PermissionKey =
@@ -161,6 +161,7 @@ export interface MatchEvent {
   matchId: string;
   period: 1 | 2;
   type: MatchEventType;
+  starterPlayerIds?: string[]; // En MATCH_START: los 5 titulares iniciales que comienzan en pista
   playerOutId?: string; // En cambios: jugador que sale
   playerInId?: string;  // En cambios: jugador que entra
   goalPlayerId?: string;// En goles: jugador que marcó (opcional)

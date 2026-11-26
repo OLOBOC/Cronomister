@@ -1,4 +1,4 @@
-﻿import { MatchEvent, MatchPlayerRecord } from '@/types';
+import { MatchEvent, MatchPlayerRecord } from '@/types';
 import { isAttendanceIncludedInStats, isMatchIncludedInMinuteStats, getLinkedPlayerId } from './statsPolicy';
 
 export interface PlayerInterval {
@@ -21,7 +21,8 @@ export interface CalculationResult {
  */
 export function calculateMinutesFromEvents(
   events: MatchEvent[],
-  starters: string[]
+  starters: string[] = [],
+  currentSecond?: number
 ): CalculationResult {
   const sortedEvents = [...events].sort((a, b) => a.matchSecond - b.matchSecond);
 
@@ -38,8 +39,11 @@ export function calculateMinutesFromEvents(
     switch (ev.type) {
       case 'MATCH_START': {
         isClockRunning = true;
-        // Los titulares entran al segundo ev.matchSecond (normalmente 0)
-        for (const pid of starters) {
+        // Los titulares iniciales provienen del evento o del argumento fallback
+        const initial = (ev.starterPlayerIds && ev.starterPlayerIds.length > 0)
+          ? ev.starterPlayerIds
+          : starters;
+        for (const pid of initial) {
           activeOnPitch.add(pid);
           activeEntrySecond[pid] = ev.matchSecond;
         }
@@ -129,14 +133,25 @@ export function calculateMinutesFromEvents(
     }
   }
 
-  // Redondear a minutos reglamentarios enteros (con redondeo estándar o techo/suelo)
+  // Si el reloj está en marcha y se pasa el segundo actual, computar tiempo vivo transcurrido
+  const liveEffectiveSeconds: Record<string, number> = { ...playerSeconds };
+  if (isClockRunning && currentSecond !== undefined && currentSecond > currentMatchSecond) {
+    for (const pid of activeOnPitch) {
+      const entered = activeEntrySecond[pid] ?? currentMatchSecond;
+      const delta = Math.max(0, currentSecond - entered);
+      liveEffectiveSeconds[pid] = (liveEffectiveSeconds[pid] || 0) + delta;
+    }
+    currentMatchSecond = currentSecond;
+  }
+
+  // Redondear a minutos reglamentarios enteros
   const playerMinutes: Record<string, number> = {};
-  for (const [pid, secs] of Object.entries(playerSeconds)) {
+  for (const [pid, secs] of Object.entries(liveEffectiveSeconds)) {
     playerMinutes[pid] = Math.round(secs / 60);
   }
 
   return {
-    playerSeconds,
+    playerSeconds: liveEffectiveSeconds,
     playerMinutes,
     activeOnPitch,
     currentMatchSecond,

@@ -1,8 +1,9 @@
-﻿export const STATS_START_DATE = '2026-11-09';
+export const STATS_START_DATE = '2026-11-09';
 export const DEBA_ATTENDANCE_START_DATE = '2026-11-12';
 export const DEBA_MATCH_START_DATE = '2026-11-13';
 export const PERCHERA_MATCH_ID = 'm-prec-6';
 export const CODEMA_MATCH_ID = 'm-prec-7';
+export const ASUNCION_MATCH_ID = 'm-prec-8';
 export const LEGACY_ATTENDANCE_PLAYER_IDS = new Set(['p-8']);
 
 /**

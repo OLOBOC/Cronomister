@@ -1,6 +1,6 @@
-﻿'use client';
+'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Match, Team, Player, UserProfile, MatchEvent, MatchPlayerRecord } from '@/types';
 import {
   Play,
@@ -11,6 +11,9 @@ import {
   ChevronLeft,
   FastForward,
   Trophy,
+  Coffee,
+  AlertCircle,
+  Users,
 } from 'lucide-react';
 import {
   acquireMatchLock,
@@ -19,7 +22,11 @@ import {
   getMatchEvents,
   updateMatch,
   getMatchHalfDuration,
+  subscribeToStore,
+  syncSharedDataFromCloud,
+  flushCloudSync,
 } from '@/lib/storage';
+import { hasPermission } from '@/lib/permissions';
 import { calculateMinutesFromEvents } from '@/lib/minuteEngine';
 
 interface MatchLiveViewProps {
@@ -43,9 +50,12 @@ export function MatchLiveView({
   const halfSeconds = getMatchHalfDuration(match, team) * 60;
   const totalMatchSeconds = halfSeconds * 2;
 
-  // Estado previo (setup) vs juego (live)
+  const canControl = currentUser.role === 'admin' || hasPermission(currentUser, team.id, 'control_match');
+
+  // Estado previo (setup) vs juego (live) vs descanso (break) vs finalizado (finished)
   const [phase, setPhase] = useState<'setup' | 'live' | 'break' | 'finished'>('setup');
-  const [starters, setStarters] = useState<string[]>([]);
+  const [initialStarters, setInitialStarters] = useState<string[]>([]);
+  const [pitchPlayers, setPitchPlayers] = useState<string[]>([]);
   const [bench, setBench] = useState<string[]>([]);
   const [uncalled, setUncalled] = useState<string[]>([]);
 
@@ -64,7 +74,7 @@ export function MatchLiveView({
   const [scoreMareo, setScoreMareo] = useState(match.scoreMareo ?? 0);
   const [scoreRival, setScoreRival] = useState(match.scoreRival ?? 0);
 
-  // Selección para sustitución en 2 toques
+  // Selección para sustitución en 2 toques (funciona tanto en directo como en el descanso)
   const [selectedPitchPlayerId, setSelectedPitchPlayerId] = useState<string | null>(null);
 
   // Modal para asignar goleador
@@ -77,71 +87,150 @@ export function MatchLiveView({
   const lastTickTimeRef = useRef<number>(Date.now());
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
-  // 1. Inicialización de Convocatoria y Titulares
-  useEffect(() => {
-    // Si ya hay registros previos o eventos
-    const loadedEvents = getMatchEvents(match.id);
-    setEvents(loadedEvents);
+  const addLog = (msg: string) => {
+    setEventLog((prev) => [msg, ...prev.slice(0, 20)]);
+  };
 
-    if (loadedEvents.length > 0) {
-      // Identificar jugadores en pista a partir de eventos
-      const calc = calculateMinutesFromEvents(loadedEvents, []);
-      setMatchSecond(calc.currentMatchSecond);
-      setIsClockRunning(calc.isClockRunning);
+  // Reconstrucción determinista del estado del partido a partir de la lista ordenada de eventos
+  const applyEventsToState = useCallback(
+    (loadedEvents: MatchEvent[]) => {
+      setEvents(loadedEvents);
 
-      const onPitch = Array.from(calc.activeOnPitch);
-      setStarters(onPitch);
-      setBench(players.filter((p) => !onPitch.includes(p.id)).map((p) => p.id));
-      setPhase(calc.currentMatchSecond >= halfSeconds && calc.currentMatchSecond < totalMatchSeconds ? 'break' : 'live');
-    } else {
-      // Exigir que la alineación inicial se seleccione explícitamente.
-      setStarters([]);
-      setBench(players.map((p) => p.id));
-      setUncalled([]);
-    }
+      if (loadedEvents.length === 0) {
+        setPitchPlayers([]);
+        setBench(players.map((p) => p.id));
+        setPhase('setup');
+        setCurrentPeriod(1);
+        setMatchSecond(0);
+        setIsClockRunning(false);
+        return;
+      }
 
-    // Intentar adquirir el bloqueo de partido
-    tryAcquireLock();
+      // Recuperar los 5 titulares iniciales del evento MATCH_START si existe
+      const startEv = loadedEvents.find((e) => e.type === 'MATCH_START');
+      const startersFromEvent = startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
+        ? startEv.starterPlayerIds
+        : initialStarters;
 
-    // Heartbeat para renovar el bloqueo cada 15 segundos
-    const heartbeat = setInterval(() => {
-      tryAcquireLock();
-    }, 15000);
+      if (startersFromEvent.length > 0) {
+        setInitialStarters(startersFromEvent);
+      }
 
-    return () => {
-      clearInterval(heartbeat);
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [match.id]);
+      const calc = calculateMinutesFromEvents(loadedEvents, startersFromEvent);
 
-  const tryAcquireLock = () => {
-    const res = acquireMatchLock(match.id);
+      // Los jugadores actualmente en pista según la cadena de eventos
+      const onPitchSet = new Set(calc.activeOnPitch);
+      let currentOnPitch = Array.from(onPitchSet);
+
+      // Garantizar que SIEMPRE haya exactamente pitchCapacity (5) jugadores en pista si hubo titulares
+      if (currentOnPitch.length < pitchCapacity && startersFromEvent.length >= pitchCapacity) {
+        for (const starterId of startersFromEvent) {
+          if (!onPitchSet.has(starterId) && currentOnPitch.length < pitchCapacity) {
+            currentOnPitch.push(starterId);
+            onPitchSet.add(starterId);
+          }
+        }
+      }
+
+      setPitchPlayers(currentOnPitch);
+      setBench(players.filter((p) => !onPitchSet.has(p.id) && !uncalled.includes(p.id)).map((p) => p.id));
+
+      const hasMatchEnd = loadedEvents.some((e) => e.type === 'MATCH_END');
+      const hasSecondHalfStart = loadedEvents.some((e) => e.type === 'SECOND_HALF_START');
+      const hasHalfEnd = loadedEvents.some((e) => e.type === 'HALF_END');
+
+      if (hasMatchEnd) {
+        setPhase('finished');
+        setCurrentPeriod(2);
+        setIsClockRunning(false);
+        setMatchSecond(calc.currentMatchSecond);
+      } else if (hasSecondHalfStart) {
+        setPhase('live');
+        setCurrentPeriod(2);
+        setIsClockRunning(calc.isClockRunning);
+        setMatchSecond(calc.currentMatchSecond);
+      } else if (hasHalfEnd) {
+        setPhase('break');
+        setCurrentPeriod(1);
+        setIsClockRunning(false);
+        setMatchSecond(halfSeconds);
+      } else {
+        setPhase('live');
+        setCurrentPeriod(1);
+        setIsClockRunning(calc.isClockRunning);
+        setMatchSecond(calc.currentMatchSecond);
+      }
+
+      // Contar goles mareo y rival desde eventos para consistencia multiusuario
+      const mareoGoals = loadedEvents.filter((e) => e.type === 'GOAL_MAREO').length;
+      const rivalGoals = loadedEvents.filter((e) => e.type === 'GOAL_RIVAL').length;
+      if (mareoGoals > 0 || rivalGoals > 0) {
+        setScoreMareo(mareoGoals);
+        setScoreRival(rivalGoals);
+      }
+    },
+    [halfSeconds, initialStarters, pitchCapacity, players, uncalled]
+  );
+
+  const tryAcquireLock = (force = false) => {
+    const res = acquireMatchLock(match.id, force);
     if (res.success) {
       setHasLock(true);
       setLockHolder(null);
     } else {
       setHasLock(false);
-      setLockHolder(res.holderName || 'otro usuario');
+      setLockHolder(res.holderName || 'otro delegado');
     }
   };
 
-  const handleForceTakeControl = () => {
-    if (currentUser.role === 'admin') {
-      acquireMatchLock(match.id);
-      setHasLock(true);
-      setLockHolder(null);
+  const handleTakeControl = () => {
+    if (canControl) {
+      tryAcquireLock(true);
+      addLog(`Control del partido asignado a ${currentUser.name}`);
     }
   };
+
+  // 1. Inicialización, suscripción reactiva a cambios de store y sincronización en la nube
+  useEffect(() => {
+    const initialEvents = getMatchEvents(match.id);
+    applyEventsToState(initialEvents);
+
+    tryAcquireLock(false);
+
+    // Heartbeat para renovar el lease de bloqueo
+    const heartbeat = setInterval(() => {
+      tryAcquireLock(false);
+    }, 12000);
+
+    // Suscripción al store local (eventos de otra pestaña o sincronizados desde Supabase)
+    const unsubscribeStore = subscribeToStore(() => {
+      const refreshedEvents = getMatchEvents(match.id);
+      applyEventsToState(refreshedEvents);
+    });
+
+    // Sondeo periódico a Supabase cada 3 segundos durante el partido para coordinación instantánea
+    const cloudPollInterval = setInterval(() => {
+      syncSharedDataFromCloud(team.id).catch(() => {});
+    }, 3000);
+
+    return () => {
+      clearInterval(heartbeat);
+      clearInterval(cloudPollInterval);
+      unsubscribeStore();
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [match.id, team.id]);
 
   // Formateador MM:SS
   const formatTime = (secs: number) => {
-    const m = Math.floor(secs / 60);
-    const s = Math.floor(secs % 60);
+    const clamped = Math.max(0, Math.floor(secs));
+    const m = Math.floor(clamped / 60);
+    const s = Math.floor(clamped % 60);
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
-  // 2. Loop del cronómetro con compensación de Date.now() para sobrevivir a bloqueo de pantalla
+  // 2. Loop del cronómetro con compensación de Date.now() para resistir bloqueo/suspensión de pantalla
   useEffect(() => {
     if (isClockRunning && hasLock) {
       lastTickTimeRef.current = Date.now();
@@ -155,7 +244,6 @@ export function MatchLiveView({
           const limit = currentPeriod === 1 ? halfSeconds : totalMatchSeconds;
           const next = Math.min(limit, prev + deltaRealSeconds);
 
-          // Si llega al final de la parte
           if (next >= limit) {
             if (currentPeriod === 1) {
               handleHalfEnd(limit);
@@ -174,78 +262,90 @@ export function MatchLiveView({
       if (timerRef.current) clearInterval(timerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isClockRunning, currentPeriod, speedMultiplier, hasLock]);
+  }, [isClockRunning, currentPeriod, speedMultiplier, hasLock, halfSeconds, totalMatchSeconds]);
 
-  // Manejadores de Setup
+  // Manejadores de alineación inicial (Setup previo al pitido)
   const toggleStarter = (playerId: string) => {
-    if (starters.includes(playerId)) {
-      setStarters(starters.filter((id) => id !== playerId));
-      setBench([...bench, playerId]);
+    if (pitchPlayers.includes(playerId)) {
+      setPitchPlayers((prev) => prev.filter((id) => id !== playerId));
+      setBench((prev) => [...prev, playerId]);
     } else {
-      if (starters.length >= pitchCapacity) {
+      if (pitchPlayers.length >= pitchCapacity) {
         alert(`Solo puede haber ${pitchCapacity} jugadores titulares en pista.`);
         return;
       }
-      setBench(bench.filter((id) => id !== playerId));
-      setStarters([...starters, playerId]);
+      setBench((prev) => prev.filter((id) => id !== playerId));
+      setPitchPlayers((prev) => [...prev, playerId]);
     }
   };
 
+  // Pitido inicial del árbitro: inicio oficial del partido
   const handleStartMatch = () => {
     if (!hasLock) {
-      alert('No tienes el control de este partido. Vuelve a intentarlo cuando esté disponible.');
+      alert('No tienes el control del cronómetro. Pulsa "Tomar control" para iniciar el partido.');
       return;
     }
 
-    if (starters.length !== pitchCapacity) {
-      alert(`Debes seleccionar exactamente ${pitchCapacity} jugadores titulares.`);
+    if (pitchPlayers.length !== pitchCapacity) {
+      alert(`Debes seleccionar exactamente ${pitchCapacity} jugadores titulares para comenzar el partido.`);
       return;
     }
+
+    const selectedStarters = [...pitchPlayers];
+    setInitialStarters(selectedStarters);
 
     const ev = appendMatchEvent({
       matchId: match.id,
       period: 1,
       type: 'MATCH_START',
+      starterPlayerIds: selectedStarters,
       matchSecond: 0,
       comment: 'Inicio del partido',
     });
 
     setEvents((prev) => [...prev, ev]);
+    setMatchSecond(0);
+    setCurrentPeriod(1);
     setIsClockRunning(true);
     setPhase('live');
-    addLog('00:00 · Comienza el partido');
+    addLog('00:00 · ¡Comienza el partido!');
+    flushCloudSync().catch(() => {});
   };
 
   const handleToggleClock = () => {
     if (!hasLock) return;
 
     if (isClockRunning) {
-      // Pausa
+      // Pausa del cronómetro (por lesión o tiempo muerto)
+      const sec = Math.floor(matchSecond);
       const ev = appendMatchEvent({
         matchId: match.id,
         period: currentPeriod,
         type: 'CLOCK_PAUSE',
-        matchSecond: Math.floor(matchSecond),
+        matchSecond: sec,
         comment: 'Pausa del cronómetro',
       });
       setEvents((prev) => [...prev, ev]);
       setIsClockRunning(false);
-      addLog(`${formatTime(matchSecond)} · Reloj pausado`);
+      addLog(`${formatTime(sec)} · Reloj pausado`);
     } else {
-      // Reanudación
+      // Reanudación del cronómetro
+      const sec = Math.floor(matchSecond);
       const ev = appendMatchEvent({
         matchId: match.id,
         period: currentPeriod,
         type: 'CLOCK_RESUME',
-        matchSecond: Math.floor(matchSecond),
+        matchSecond: sec,
         comment: 'Reanudación del cronómetro',
       });
       setEvents((prev) => [...prev, ev]);
       setIsClockRunning(true);
-      addLog(`${formatTime(matchSecond)} · Reloj en marcha`);
+      addLog(`${formatTime(sec)} · Reloj en marcha`);
     }
+    flushCloudSync().catch(() => {});
   };
 
+  // Pitido de fin de la 1ª parte (25 min Pre C / 20 min Debutantes)
   const handleHalfEnd = (sec: number) => {
     setIsClockRunning(false);
     setPhase('break');
@@ -254,16 +354,26 @@ export function MatchLiveView({
       period: 1,
       type: 'HALF_END',
       matchSecond: sec,
-      comment: 'Fin de la 1ª parte',
+      comment: 'Fin de la 1ª parte (Descanso)',
     });
     setEvents((prev) => [...prev, ev]);
-    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte)`);
+    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte). Siempre permanecen los 5 en pista y puedes hacer cambios.`);
+    flushCloudSync().catch(() => {});
   };
 
+  // Pitido de inicio de la 2ª parte: reanudación con los 5 jugadores elegidos
   const handleStartSecondHalf = () => {
+    if (!hasLock) return;
+    if (pitchPlayers.length !== pitchCapacity) {
+      alert(`Debe haber exactamente ${pitchCapacity} jugadores en pista para iniciar la segunda parte.`);
+      return;
+    }
+
     setCurrentPeriod(2);
     setPhase('live');
+    setMatchSecond(halfSeconds);
     setIsClockRunning(true);
+
     const ev = appendMatchEvent({
       matchId: match.id,
       period: 2,
@@ -271,10 +381,13 @@ export function MatchLiveView({
       matchSecond: halfSeconds,
       comment: 'Inicio de la 2ª parte',
     });
+
     setEvents((prev) => [...prev, ev]);
-    addLog(`${formatTime(halfSeconds)} · Comienza la 2ª parte`);
+    addLog(`${formatTime(halfSeconds)} · ¡Comienza la 2ª parte!`);
+    flushCloudSync().catch(() => {});
   };
 
+  // Fin reglamentario del partido
   const handleMatchTimeFinished = (sec: number) => {
     setIsClockRunning(false);
     setPhase('finished');
@@ -287,17 +400,15 @@ export function MatchLiveView({
     });
     setEvents((prev) => [...prev, ev]);
     addLog(`${formatTime(sec)} · Fin del partido`);
+    flushCloudSync().catch(() => {});
   };
 
   // Sustitución en 2 toques:
-  // 1. Tocar al jugador en pista
-  // 2. Tocar al jugador del banquillo
+  // 1. Tocar al jugador en pista que sale
+  // 2. Tocar al jugador del banquillo que entra
+  // Totalmente operativo tanto durante el juego como en el descanso
   const handlePitchPlayerTap = (playerId: string) => {
     if (!hasLock) return;
-    if (phase === 'break') {
-      alert('Los cambios durante el descanso se aplican al reanudar o ajustando la alineación.');
-      return;
-    }
 
     if (selectedPitchPlayerId === playerId) {
       setSelectedPitchPlayerId(null);
@@ -317,25 +428,34 @@ export function MatchLiveView({
     const inPlayer = players.find((p) => p.id === benchPlayerId);
 
     const currentSec = Math.floor(matchSecond);
+    const isAtBreak = phase === 'break';
+    const periodForSub = isAtBreak ? 2 : currentPeriod;
 
     const ev = appendMatchEvent({
       matchId: match.id,
-      period: currentPeriod,
+      period: periodForSub,
       type: 'SUBSTITUTION',
       playerOutId: selectedPitchPlayerId,
       playerInId: benchPlayerId,
       matchSecond: currentSec,
-      comment: `Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`,
+      comment: isAtBreak
+        ? `Cambio al descanso: Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`
+        : `Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`,
     });
 
     setEvents((prev) => [...prev, ev]);
 
-    // Actualizar listas de pista y banquillo
-    setStarters((prev) => prev.map((id) => (id === selectedPitchPlayerId ? benchPlayerId : id)));
+    // Actualizar pista y banquillo preservando ESTRICTAMENTE los 5 jugadores
+    setPitchPlayers((prev) => prev.map((id) => (id === selectedPitchPlayerId ? benchPlayerId : id)));
     setBench((prev) => prev.map((id) => (id === benchPlayerId ? selectedPitchPlayerId : id)));
 
-    addLog(`${formatTime(currentSec)} · Cambio: Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`);
+    addLog(
+      `${formatTime(currentSec)} · ${
+        isAtBreak ? 'Cambio al descanso' : 'Cambio'
+      }: Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`
+    );
     setSelectedPitchPlayerId(null);
+    flushCloudSync().catch(() => {});
   };
 
   // Gestión de goles
@@ -355,6 +475,7 @@ export function MatchLiveView({
       });
       setEvents((prev) => [...prev, ev]);
       addLog(`${formatTime(matchSecond)} · Gol del rival (${scoreMareo} - ${scoreRival + 1})`);
+      flushCloudSync().catch(() => {});
     }
   };
 
@@ -373,25 +494,42 @@ export function MatchLiveView({
 
     setEvents((prev) => [...prev, ev]);
     addLog(
-      `${formatTime(matchSecond)} · Gol de Mareo! ${scorer ? scorer.firstName : ''} (${scoreMareo + 1} - ${scoreRival})`
+      `${formatTime(matchSecond)} · ¡Gol de Mareo! ${scorer ? scorer.firstName : ''} (${scoreMareo + 1} - ${scoreRival})`
     );
     setIsGoalModalOpen(false);
+    flushCloudSync().catch(() => {});
   };
 
-  const addLog = (msg: string) => {
-    setEventLog((prev) => [msg, ...prev.slice(0, 15)]);
-  };
-
-  // Guardar partido finalizado
+  // Finalizar y registrar cómputos en la base de datos
   const handleFinishAndSave = () => {
-    // 1. Asegurar evento MATCH_END
-    const calc = calculateMinutesFromEvents(
-      events,
-      // Jugadores que empezaron como titulares en MATCH_START
-      events.length > 0 && events[0].type === 'MATCH_START' ? starters : []
-    );
+    if (!hasLock) return;
 
-    // 2. Construir records con origen 'direct'
+    let finalEvents = [...events];
+    const hasEndEvent = finalEvents.some((e) => e.type === 'MATCH_END');
+    const finalSec = Math.floor(matchSecond);
+
+    if (!hasEndEvent) {
+      const endEv = appendMatchEvent({
+        matchId: match.id,
+        period: currentPeriod,
+        type: 'MATCH_END',
+        matchSecond: finalSec,
+        comment: 'Fin reglamentario del partido',
+      });
+      finalEvents = [...finalEvents, endEv];
+      setEvents(finalEvents);
+    }
+
+    // Recuperar los 5 titulares iniciales reales guardados en MATCH_START
+    const startEv = finalEvents.find((e) => e.type === 'MATCH_START');
+    const trueStarters = startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
+      ? startEv.starterPlayerIds
+      : initialStarters;
+
+    // Calcular minutaje real exacto de todos los jugadores
+    const calc = calculateMinutesFromEvents(finalEvents, trueStarters, finalSec);
+
+    // Construir records con minutaje verificado y origen 'direct'
     const finalRecords: Record<string, MatchPlayerRecord> = {};
     players.forEach((p) => {
       const isCalled = !uncalled.includes(p.id);
@@ -400,9 +538,9 @@ export function MatchLiveView({
         finalRecords[p.id] = {
           playerId: p.id,
           status: 'J',
-          isStarter: starters.includes(p.id),
+          isStarter: trueStarters.includes(p.id),
           minutes: mins,
-          source: 'direct', // Origen directo de cronómetro
+          source: 'direct', // Origen oficial directo de cronómetro
         };
       } else {
         finalRecords[p.id] = {
@@ -423,11 +561,16 @@ export function MatchLiveView({
     });
 
     releaseMatchLock(match.id);
+    flushCloudSync().catch(() => {});
     onFinishMatch();
   };
 
-  // Cálculo en vivo de minutos acumulados por jugador
-  const liveMinutesCalc = calculateMinutesFromEvents(events, starters);
+  // Minutaje en vivo dinámico con segundos acumulados en tiempo real
+  const liveMinutesCalc = calculateMinutesFromEvents(
+    events,
+    initialStarters.length > 0 ? initialStarters : pitchPlayers,
+    Math.floor(matchSecond)
+  );
 
   // --- RENDER VISTA DE SETUP (PREVIA AL PARTIDO) ---
   if (phase === 'setup') {
@@ -444,7 +587,7 @@ export function MatchLiveView({
           <div className="flex items-center justify-between gap-2 mb-2">
             <div>
               <h2 className="text-xl font-extrabold tracking-tight">
-                Convocatoria y Titulares
+                Alineación Inicial Titular
               </h2>
               <p className="text-xs text-[var(--mute)]">
                 {match.matchType === 'tournament'
@@ -454,27 +597,27 @@ export function MatchLiveView({
                   : `Jornada ${match.round}`}{' '}
                 · {match.isHome ? 'Mareo vs ' : ''}
                 {match.rival}
-                {!match.isHome ? ' vs Mareo' : ''}
+                {!match.isHome ? ' vs Mareo' : ''} · Duración: 2 × {getMatchHalfDuration(match, team)} min
               </p>
             </div>
             <span
               className={`px-3 py-1 rounded-full text-xs font-extrabold ${
-                starters.length === pitchCapacity
+                pitchPlayers.length === pitchCapacity
                   ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                   : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
               }`}
             >
-              Titulares: {starters.length} de {pitchCapacity}
+              Titulares: {pitchPlayers.length} de {pitchCapacity}
             </span>
           </div>
 
           <p className="text-xs text-[var(--mute)] mb-4">
-            Toca a los jugadores para designar los <b>{pitchCapacity} titulares</b> que comenzarán en pista.
+            Selecciona los <b>{pitchCapacity} jugadores titulares</b> que iniciarán en pista cuando el árbitro pite el inicio.
           </p>
 
           <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
             {players.map((p) => {
-              const isStarter = starters.includes(p.id);
+              const isStarter = pitchPlayers.includes(p.id);
 
               return (
                 <div
@@ -514,39 +657,65 @@ export function MatchLiveView({
 
           <button
             onClick={handleStartMatch}
-            disabled={!hasLock || starters.length !== pitchCapacity}
+            disabled={!hasLock || pitchPlayers.length !== pitchCapacity}
             className="w-full mt-4 py-3.5 bg-[var(--red)] disabled:opacity-40 hover:bg-[var(--red-hover)] text-white font-black text-base rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all"
           >
             <Play className="w-5 h-5 fill-current" />
-            <span>Inicio del partido</span>
+            <span>Pitar inicio del partido</span>
           </button>
         </div>
       </div>
     );
   }
 
-  // --- RENDER VISTA EN DIRECTO (LIVE STOPWATCH) ---
+  // --- RENDER VISTA EN DIRECTO / DESCANSO / FINALIZADO ---
   const selectedPitchPlayer = players.find((p) => p.id === selectedPitchPlayerId);
 
   return (
     <div className="space-y-4 animate-in fade-in pb-12">
-      {/* Aviso de Match Lock (si otro dispositivo tiene el mando) */}
-      {!hasLock && (
+      {/* Barra de control y estado de bloqueo */}
+      {!hasLock ? (
         <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 shrink-0 text-amber-600" />
             <span>
-              <b>Modo monitor:</b> El cronómetro está controlado por <b>{lockHolder}</b>.
+              <b>Modo espectador:</b> Cronómetro gestionado por <b>{lockHolder}</b>.
             </span>
           </div>
-          {currentUser.role === 'admin' && (
+          {canControl && (
             <button
-              onClick={handleForceTakeControl}
-              className="px-2.5 py-1 bg-amber-600 text-white font-bold rounded-lg shrink-0 text-[11px]"
+              onClick={handleTakeControl}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-extrabold rounded-xl shrink-0 text-xs shadow-xs"
             >
-              Forzar control
+              Tomar control
             </button>
           )}
+        </div>
+      ) : (
+        <div className="flex items-center justify-between px-1 text-xs text-emerald-700 dark:text-emerald-300 font-bold">
+          <span className="flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            Tienes el control del partido ({currentUser.name})
+          </span>
+          <button
+            onClick={onExit}
+            className="text-[var(--mute)] hover:text-[var(--ink)] font-semibold underline text-[11px]"
+          >
+            Minimizar vista
+          </button>
+        </div>
+      )}
+
+      {/* Banner especial durante el DESCANSO */}
+      {phase === 'break' && (
+        <div className="p-4 rounded-3xl bg-blue-500/10 border-2 border-blue-500/30 text-xs text-blue-900 dark:text-blue-200 space-y-2 animate-in fade-in">
+          <div className="flex items-center gap-2 font-black text-sm text-blue-700 dark:text-blue-300">
+            <Coffee className="w-5 h-5" />
+            <span>Descanso Reglamentario ({formatTime(halfSeconds)})</span>
+          </div>
+          <p className="text-[11px] opacity-90 leading-relaxed">
+            Los 5 jugadores de la primera parte están en pista. Puedes hacer cambios ahora tocando a quien sale y luego al que entra. Cuando el árbitro pite el inicio, pulsa <b>&quot;Pitar inicio 2ª parte&quot;</b> para reanudar el cronómetro.
+          </p>
         </div>
       )}
 
@@ -570,13 +739,13 @@ export function MatchLiveView({
           <div className="flex items-center justify-center gap-2 pt-1">
             <button
               onClick={() => handleGoal('mareo')}
-              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs flex items-center gap-1 shadow-xs"
+              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-xs"
             >
               <Trophy className="w-3.5 h-3.5" /> + Gol Mareo
             </button>
             <button
               onClick={() => handleGoal('rival')}
-              className="px-3 py-1.5 rounded-xl bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 font-extrabold text-xs shadow-xs"
+              className="px-3.5 py-1.5 rounded-xl bg-[var(--ink)] text-[var(--bg)] hover:opacity-90 font-extrabold text-xs shadow-xs"
             >
               + Gol Rival
             </button>
@@ -588,12 +757,18 @@ export function MatchLiveView({
           <div className="tabular-clock text-6xl font-black tracking-tight text-[var(--ink)]">
             {formatTime(matchSecond)}
           </div>
-          <div className="text-xs font-bold text-[var(--mute)] mt-1 uppercase tracking-wider">
-            {phase === 'break'
-              ? 'Descanso reglamentario'
-              : phase === 'finished'
-              ? 'Partido finalizado'
-              : `${currentPeriod}ª Parte · ${isClockRunning ? 'En juego' : 'Parado'}`}
+          <div className="text-xs font-bold text-[var(--mute)] mt-1 uppercase tracking-wider flex items-center justify-center gap-1.5">
+            {phase === 'break' ? (
+              <span className="text-blue-600 dark:text-blue-400 font-extrabold flex items-center gap-1">
+                <Coffee className="w-3.5 h-3.5" /> Descanso reglamentario (2ª parte preparada)
+              </span>
+            ) : phase === 'finished' ? (
+              <span className="text-emerald-600 font-extrabold">Partido finalizado</span>
+            ) : (
+              <span>
+                {currentPeriod}ª Parte · {isClockRunning ? 'En juego (Tiempo corriendo)' : 'Parado'}
+              </span>
+            )}
           </div>
         </div>
 
@@ -603,16 +778,16 @@ export function MatchLiveView({
             {phase === 'break' ? (
               <button
                 onClick={handleStartSecondHalf}
-                className="w-full py-3 bg-[var(--red)] hover:bg-[var(--red-hover)] text-white font-extrabold text-sm rounded-xl flex items-center justify-center gap-2 shadow-sm"
+                className="w-full py-3.5 bg-[var(--red)] hover:bg-[var(--red-hover)] text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-md transition-all"
               >
-                <Play className="w-4 h-4 fill-current" /> Empezar 2ª parte
+                <Play className="w-4 h-4 fill-current" /> Pitar inicio 2ª parte
               </button>
             ) : phase === 'finished' ? (
               <button
                 onClick={handleFinishAndSave}
-                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-sm"
+                className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-md"
               >
-                <Check className="w-5 h-5" /> Guardar y cerrar partido
+                <Check className="w-5 h-5" /> Guardar resultado y registrar minutos
               </button>
             ) : (
               <>
@@ -638,14 +813,14 @@ export function MatchLiveView({
                   onClick={handleFinishAndSave}
                   className="px-4 py-3 bg-[var(--bg)] border border-[var(--line)] hover:border-[var(--mute)] text-[var(--ink)] font-bold text-xs rounded-xl"
                 >
-                  Terminar
+                  Terminar partido
                 </button>
               </>
             )}
           </div>
         )}
 
-        {/* Multiplicador de velocidad para pruebas */}
+        {/* Multiplicador de velocidad para pruebas de campo */}
         <div className="pt-2 border-t border-[var(--line)]/50 flex items-center justify-center gap-2 text-xs text-[var(--mute)]">
           <span className="flex items-center gap-1 font-semibold">
             <FastForward className="w-3.5 h-3.5" /> Modo test:
@@ -668,11 +843,11 @@ export function MatchLiveView({
 
       {/* Banner de cambio activo (Toque 1 en pista) */}
       {selectedPitchPlayer && (
-        <div className="p-3 rounded-2xl bg-[var(--warnbg)] border-2 border-[var(--gold)] text-xs flex items-center justify-between gap-2 shadow-md animate-in slide-in-from-top-2">
+        <div className="p-3.5 rounded-2xl bg-[var(--warnbg)] border-2 border-[var(--gold)] text-xs flex items-center justify-between gap-2 shadow-md animate-in slide-in-from-top-2">
           <div className="flex items-center gap-2 font-bold text-[var(--warn)]">
             <ArrowRightLeft className="w-4 h-4 animate-spin-slow" />
             <span>
-              Sale: <b>{selectedPitchPlayer.fullName}</b>. Toca al jugador del banquillo que entra.
+              Sale: <b>{selectedPitchPlayer.fullName}</b>. Toca abajo al jugador que entra.
             </span>
           </div>
           <button
@@ -684,18 +859,30 @@ export function MatchLiveView({
         </div>
       )}
 
-      {/* Sección EN PISTA */}
+      {/* Aviso si por cualquier motivo no hubiese exactamente 5 */}
+      {pitchPlayers.length !== pitchCapacity && (
+        <div className="p-3 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-800 dark:text-rose-200 text-xs flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+          <span>
+            <b>Atención:</b> Hay {pitchPlayers.length} jugadores en pista (deben ser {pitchCapacity}). Toca a un jugador del banquillo para completar los 5.
+          </span>
+        </div>
+      )}
+
+      {/* Sección EN PISTA (Siempre 5 jugadores) */}
       <div>
         <div className="flex items-center justify-between text-xs text-[var(--mute)] px-1 mb-2">
           <span className="font-extrabold uppercase tracking-wider text-[var(--ink)] flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-            En Pista ({starters.length})
+            En Pista ({pitchPlayers.length} de {pitchCapacity})
           </span>
-          <span>Toca para sustituir</span>
+          <span className="text-[11px] font-semibold text-[var(--mute)]">
+            {phase === 'break' ? 'Toca para sustituir al descanso' : 'Toca para sustituir en juego'}
+          </span>
         </div>
 
         <div className="space-y-2">
-          {starters.map((playerId) => {
+          {pitchPlayers.map((playerId) => {
             const p = players.find((item) => item.id === playerId);
             if (!p) return null;
 
@@ -741,7 +928,8 @@ export function MatchLiveView({
       {/* Sección BANQUILLO */}
       <div>
         <div className="flex items-center justify-between text-xs text-[var(--mute)] px-1 mb-2">
-          <span className="font-extrabold uppercase tracking-wider text-[var(--mute)]">
+          <span className="font-extrabold uppercase tracking-wider text-[var(--mute)] flex items-center gap-1.5">
+            <Users className="w-3.5 h-3.5" />
             Banquillo ({bench.length})
           </span>
           {selectedPitchPlayer && <span className="font-bold text-[var(--warn)]">Toca quien entra</span>}
@@ -760,7 +948,7 @@ export function MatchLiveView({
                 onClick={() => handleBenchPlayerTap(p.id)}
                 className={`w-full p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
                   selectedPitchPlayer
-                    ? 'border-amber-400 bg-amber-500/5 hover:bg-amber-500/15 cursor-pointer animate-pulse'
+                    ? 'border-amber-400 bg-amber-500/10 hover:bg-amber-500/20 cursor-pointer animate-pulse'
                     : 'border-[var(--line)] bg-[var(--card)] opacity-90'
                 }`}
               >
@@ -796,7 +984,7 @@ export function MatchLiveView({
           <span className="text-xs font-bold text-[var(--mute)] uppercase tracking-wider block mb-2">
             Registro en tiempo real
           </span>
-          <div className="space-y-1 text-xs text-[var(--mute)] font-mono max-h-28 overflow-y-auto">
+          <div className="space-y-1 text-xs text-[var(--mute)] font-mono max-h-32 overflow-y-auto">
             {eventLog.map((log, idx) => (
               <div key={idx} className="truncate">
                 {log}
@@ -821,7 +1009,7 @@ export function MatchLiveView({
                   className="w-full p-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] hover:border-emerald-500 text-left text-xs font-bold flex items-center justify-between"
                 >
                   <span>{p.fullName}</span>
-                  {starters.includes(p.id) && (
+                  {pitchPlayers.includes(p.id) && (
                     <span className="text-[10px] text-emerald-600 font-semibold">En pista</span>
                   )}
                 </button>

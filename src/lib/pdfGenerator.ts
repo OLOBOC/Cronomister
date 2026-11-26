@@ -1,4 +1,4 @@
-﻿import jsPDF from 'jspdf';
+import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Player, Team, Match, TrainingSession, AttendanceRecord, AppNote } from '@/types';
 import { calculatePlayerKPIs } from './minuteEngine';
@@ -227,7 +227,7 @@ export function generatePlayerPdf({
   );
 
   const matchRows = matches.map((m) => {
-    const rec = m.records[player.id];
+    const rec = m.records[player.id] || (player.linkedPlayerId ? m.records[player.linkedPlayerId] : undefined);
     const isPlayed = rec && rec.status === 'J';
     const isStarter = isPlayed && rec.isStarter;
     const mins = isPlayed ? `${rec.minutes}` : rec ? '0' : '—';

@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { calculateMinutesFromEvents, calculatePlayerKPIs } from './minuteEngine';
 import { MatchEvent, MatchPlayerRecord } from '@/types';
 
@@ -409,5 +409,138 @@ describe('Minute Engine - Event Based Calculation', () => {
 
     expect(jorgeKpis.totalMinutes).toBe(11);
     expect(jorgeKpis.averageMinutesPerMatch).toBe(11);
+  });
+
+  it('calculates exact minutes and KPIs for Pre C match against Asunción C.F. "C" (J8)', () => {
+    const asuncionMatch = {
+      id: 'm-prec-8',
+      date: '2026-11-21',
+      isFinished: true,
+      records: {
+        'p-1': { playerId: 'p-1', status: 'J' as const, isStarter: true, minutes: 50, source: 'manual' as const },
+        'p-2': { playerId: 'p-2', status: 'J' as const, isStarter: true, minutes: 50, source: 'manual' as const },
+        'p-3': { playerId: 'p-3', status: 'J' as const, isStarter: false, minutes: 21, source: 'manual' as const }, // Pepe
+        'p-4': { playerId: 'p-4', status: 'J' as const, isStarter: true, minutes: 30, source: 'manual' as const }, // Martín
+        'p-5': { playerId: 'p-5', status: 'J' as const, isStarter: true, minutes: 25, source: 'manual' as const }, // Gonzalo
+        'p-6': { playerId: 'p-6', status: 'J' as const, isStarter: true, minutes: 34, source: 'manual' as const }, // Gino
+        'p-7': { playerId: 'p-7', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+        'p-8': { playerId: 'p-8', status: 'J' as const, isStarter: false, minutes: 24, source: 'manual' as const }, // Aitor
+        'p-9': { playerId: 'p-9', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+        'p-10': { playerId: 'p-10', status: 'J' as const, isStarter: false, minutes: 16, source: 'manual' as const }, // Jorge
+        'p-11': { playerId: 'p-11', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+      },
+    };
+
+    const unaiKpis = calculatePlayerKPIs('p-1', [asuncionMatch], [], 50);
+    const marioKpis = calculatePlayerKPIs('p-2', [asuncionMatch], [], 50);
+    const pepeKpis = calculatePlayerKPIs('p-3', [asuncionMatch], [], 50);
+    const martinKpis = calculatePlayerKPIs('p-4', [asuncionMatch], [], 50);
+    const gonzaloKpis = calculatePlayerKPIs('p-5', [asuncionMatch], [], 50);
+    const ginoKpis = calculatePlayerKPIs('p-6', [asuncionMatch], [], 50);
+    const aitorKpis = calculatePlayerKPIs('p-8', [asuncionMatch], [], 50);
+    const jorgeKpis = calculatePlayerKPIs('p-10', [asuncionMatch], [], 50);
+
+    expect(unaiKpis.totalMinutes).toBe(50);
+    expect(marioKpis.totalMinutes).toBe(50);
+    expect(ginoKpis.totalMinutes).toBe(34);
+    expect(martinKpis.totalMinutes).toBe(30);
+    expect(gonzaloKpis.totalMinutes).toBe(25);
+    expect(aitorKpis.totalMinutes).toBe(24);
+    expect(pepeKpis.totalMinutes).toBe(21);
+    expect(jorgeKpis.totalMinutes).toBe(16);
+
+    // Suma total de minutos: 50 + 50 + 34 + 30 + 25 + 24 + 21 + 16 = 250 min exactos (5 jugadores x 50 min)
+    const totalMatchMins =
+      unaiKpis.totalMinutes +
+      marioKpis.totalMinutes +
+      ginoKpis.totalMinutes +
+      martinKpis.totalMinutes +
+      gonzaloKpis.totalMinutes +
+      aitorKpis.totalMinutes +
+      pepeKpis.totalMinutes +
+      jorgeKpis.totalMinutes;
+    expect(totalMatchMins).toBe(250);
+  });
+
+  it('permite cambios al descanso y mantiene siempre los 5 jugadores en pista en la segunda parte', () => {
+    // Escenario real:
+    // 5 titulares inician: p1, p2, p3, p4, p5
+    // Al minuto 25 (1500 s) se pita el descanso (HALF_END).
+    // Durante el descanso se sustituye p5 por p8 (SUBSTITUTION a los 1500 s).
+    // Se pita el inicio de la segunda parte (SECOND_HALF_START a los 1500 s).
+    // Al minuto 50 (3000 s) finaliza el partido (MATCH_END).
+    const events: MatchEvent[] = [
+      {
+        id: 'ev-start',
+        matchId: 'm-prec-live-test',
+        period: 1,
+        type: 'MATCH_START',
+        starterPlayerIds: ['p1', 'p2', 'p3', 'p4', 'p5'],
+        matchSecond: 0,
+        realTimestamp: '2026-11-26T10:00:00Z',
+        createdBy: 'entrenador',
+      },
+      {
+        id: 'ev-half-end',
+        matchId: 'm-prec-live-test',
+        period: 1,
+        type: 'HALF_END',
+        matchSecond: 1500, // 25 min
+        realTimestamp: '2026-11-26T10:25:00Z',
+        createdBy: 'entrenador',
+      },
+      {
+        id: 'ev-sub-break',
+        matchId: 'm-prec-live-test',
+        period: 2,
+        type: 'SUBSTITUTION',
+        playerOutId: 'p5',
+        playerInId: 'p8',
+        matchSecond: 1500, // Cambio en el descanso
+        realTimestamp: '2026-11-26T10:30:00Z',
+        createdBy: 'entrenador',
+      },
+      {
+        id: 'ev-second-half-start',
+        matchId: 'm-prec-live-test',
+        period: 2,
+        type: 'SECOND_HALF_START',
+        matchSecond: 1500,
+        realTimestamp: '2026-11-26T10:35:00Z',
+        createdBy: 'entrenador',
+      },
+      {
+        id: 'ev-match-end',
+        matchId: 'm-prec-live-test',
+        period: 2,
+        type: 'MATCH_END',
+        matchSecond: 3000, // 50 min
+        realTimestamp: '2026-11-26T11:00:00Z',
+        createdBy: 'entrenador',
+      },
+    ];
+
+    // Incluso si se llama pasando array vacío de titulares, lo recupera del evento MATCH_START
+    const result = calculateMinutesFromEvents(events, []);
+
+    // p1, p2, p3, p4 jugaron todo el partido (50 min = 3000 s)
+    expect(result.playerMinutes['p1']).toBe(50);
+    expect(result.playerMinutes['p2']).toBe(50);
+    expect(result.playerMinutes['p3']).toBe(50);
+    expect(result.playerMinutes['p4']).toBe(50);
+
+    // p5 jugó la 1ª parte (25 min = 1500 s)
+    expect(result.playerMinutes['p5']).toBe(25);
+
+    // p8 entró al descanso y jugó la 2ª parte (25 min = 1500 s)
+    expect(result.playerMinutes['p8']).toBe(25);
+
+    // Los jugadores en pista activos son exactamente 5 (p1, p2, p3, p4, p8)
+    expect(result.activeOnPitch.size).toBe(5);
+    expect(Array.from(result.activeOnPitch).sort()).toEqual(['p1', 'p2', 'p3', 'p4', 'p8'].sort());
+
+    // La suma de minutos de todo el equipo es 50*4 + 25 + 25 = 250 min exactos
+    const sumMins = Object.values(result.playerMinutes).reduce((acc, m) => acc + m, 0);
+    expect(sumMins).toBe(250);
   });
 });

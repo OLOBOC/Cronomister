@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import React, { useState } from 'react';
 import { Player, Team, Match, TrainingSession, AttendanceRecord, AppNote, UserProfile } from '@/types';
@@ -211,7 +211,7 @@ export function PlayerFichaView({
         <div className="overflow-x-auto pt-2 pb-1">
           <div className="min-w-[280px] h-32 flex items-end justify-around gap-2 px-2 border-b border-[var(--line)]">
             {matches.map((m) => {
-              const rec = m.records[player.id];
+              const rec = m.records[player.id] || (player.linkedPlayerId ? m.records[player.linkedPlayerId] : undefined);
               const isPlayed = rec && rec.status === 'J';
               const mins = isPlayed ? rec.minutes : 0;
               const heightPercent = totalMatchDuration > 0 ? Math.min(100, (mins / totalMatchDuration) * 100) : 0;
