@@ -543,4 +543,42 @@ describe('Minute Engine - Event Based Calculation', () => {
     const sumMins = Object.values(result.playerMinutes).reduce((acc, m) => acc + m, 0);
     expect(sumMins).toBe(250);
   });
+
+  it('no penaliza el promedio de minutos ni cuenta como partido jugado a los niños que no vinieron (status X)', () => {
+    // Si un niño juega 40 min en J1, no viene a J2 (status 'X'), y juega 50 min en J3:
+    // Su media debe ser (40 + 50) / 2 = 45 min/partido (NUNCA 90 / 3 = 30)
+    const matches = [
+      {
+        id: 'm-test-1',
+        date: '2026-11-10',
+        isFinished: true,
+        records: {
+          'p-test': { playerId: 'p-test', status: 'J' as const, isStarter: true, minutes: 40, source: 'direct' as const },
+        },
+      },
+      {
+        id: 'm-test-2',
+        date: '2026-11-17',
+        isFinished: true,
+        records: {
+          'p-test': { playerId: 'p-test', status: 'X' as const, isStarter: false, minutes: 0, source: 'direct' as const }, // No vino
+        },
+      },
+      {
+        id: 'm-test-3',
+        date: '2026-11-24',
+        isFinished: true,
+        records: {
+          'p-test': { playerId: 'p-test', status: 'J' as const, isStarter: true, minutes: 50, source: 'direct' as const },
+        },
+      },
+    ];
+
+    const kpis = calculatePlayerKPIs('p-test', matches, [], 50);
+
+    expect(kpis.matchesAttended).toBe(2); // Solo 2 jugados
+    expect(kpis.totalMinutes).toBe(90);
+    expect(kpis.averageMinutesPerMatch).toBe(45); // (40 + 50) / 2 = 45
+    expect(kpis.percentMatchTime).toBe(0.9); // 45 / 50 = 90%
+  });
 });

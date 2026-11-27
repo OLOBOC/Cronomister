@@ -230,7 +230,7 @@ export function generatePlayerPdf({
     const rec = m.records[player.id] || (player.linkedPlayerId ? m.records[player.linkedPlayerId] : undefined);
     const isPlayed = rec && rec.status === 'J';
     const isStarter = isPlayed && rec.isStarter;
-    const mins = isPlayed ? `${rec.minutes}` : rec ? '0' : '—';
+    const mins = isPlayed ? `${rec.minutes}` : '—';
     const sourceTag = isPlayed
       ? rec.source === 'manual'
         ? ' ✎'
@@ -250,7 +250,7 @@ export function generatePlayerPdf({
       (m.matchType === 'tournament' && m.tournamentName ? `[${m.tournamentName}] ` : '') +
       (m.isHome ? `Mareo vs ${m.rival}` : `${m.rival} vs Mareo`);
     const formattedDate = m.date.split('-').reverse().join('/');
-    const convocadoLabel = !rec ? '—' : isPlayed ? 'Sí' : 'No';
+    const convocadoLabel = !rec ? '—' : isPlayed ? 'Sí' : 'No vino';
     const titularLabel = !isPlayed ? '—' : isStarter ? 'Titular' : 'Suplente';
     const scoreLabel =
       m.status === 'finished' &&

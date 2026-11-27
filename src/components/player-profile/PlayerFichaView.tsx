@@ -219,12 +219,14 @@ export function PlayerFichaView({
               return (
                 <div key={m.id} className="flex-1 flex flex-col items-center justify-end h-full group">
                   <span className="text-[10px] font-black text-[var(--ink)] opacity-90 mb-1">
-                    {isPlayed ? mins : rec ? '0' : '—'}
+                    {isPlayed ? mins : rec?.status === 'X' ? 'Baja' : '—'}
                   </span>
                   <div className="w-full max-w-[32px] bg-[var(--line)] rounded-t-md overflow-hidden h-24 flex items-end">
                     <div
-                      className="w-full bg-[var(--red)] rounded-t-md transition-all duration-300"
-                      style={{ height: `${heightPercent}%` }}
+                      className={`w-full rounded-t-md transition-all duration-300 ${
+                        isPlayed ? 'bg-[var(--red)]' : 'bg-transparent'
+                      }`}
+                      style={{ height: isPlayed ? `${heightPercent}%` : '0%' }}
                     />
                   </div>
                   <span className="text-[10px] text-[var(--mute)] font-bold mt-1">

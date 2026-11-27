@@ -14,6 +14,9 @@ import {
   Coffee,
   AlertCircle,
   Users,
+  UserX,
+  UserCheck,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   acquireMatchLock,
@@ -94,17 +97,13 @@ export function MatchLiveView({
   // Reconstrucción determinista del estado del partido a partir de la lista ordenada de eventos
   const applyEventsToState = useCallback(
     (loadedEvents: MatchEvent[]) => {
-      setEvents(loadedEvents);
-
+      // IMPORTANTE: Si la lista de eventos está vacía, el partido AÚN NO HA COMENZADO.
+      // Jamás sobreescribir ni resetear la selección de titulares/ausentes que el usuario esté configurando.
       if (loadedEvents.length === 0) {
-        setPitchPlayers([]);
-        setBench(players.map((p) => p.id));
-        setPhase('setup');
-        setCurrentPeriod(1);
-        setMatchSecond(0);
-        setIsClockRunning(false);
         return;
       }
+
+      setEvents(loadedEvents);
 
       // Recuperar los 5 titulares iniciales del evento MATCH_START si existe
       const startEv = loadedEvents.find((e) => e.type === 'MATCH_START');
@@ -190,10 +189,36 @@ export function MatchLiveView({
     }
   };
 
-  // 1. Inicialización, suscripción reactiva a cambios de store y sincronización en la nube
+  // 1. Inicialización de estado y recuperación de convocatoria previa (records si existen)
   useEffect(() => {
     const initialEvents = getMatchEvents(match.id);
-    applyEventsToState(initialEvents);
+    if (initialEvents.length > 0) {
+      applyEventsToState(initialEvents);
+    } else {
+      // Si el partido está pendiente, inicializar o recuperar convocatoria guardada en match.records
+      const existingRecords = match.records || {};
+      const recoveredUncalled: string[] = [];
+      const recoveredPitch: string[] = [];
+
+      players.forEach((p) => {
+        const rec = existingRecords[p.id];
+        if (rec?.status === 'X') {
+          recoveredUncalled.push(p.id);
+        } else if (rec?.isStarter) {
+          recoveredPitch.push(p.id);
+        }
+      });
+
+      const validPitch = recoveredPitch.slice(0, pitchCapacity);
+      setPitchPlayers(validPitch);
+      setUncalled(recoveredUncalled);
+      setBench(
+        players
+          .filter((p) => !validPitch.includes(p.id) && !recoveredUncalled.includes(p.id))
+          .map((p) => p.id)
+      );
+      setPhase('setup');
+    }
 
     tryAcquireLock(false);
 
@@ -202,25 +227,32 @@ export function MatchLiveView({
       tryAcquireLock(false);
     }, 12000);
 
-    // Suscripción al store local (eventos de otra pestaña o sincronizados desde Supabase)
+    // Suscripción al store local: SOLO si hay eventos nuevos se aplican (evita deseleccionar en setup)
     const unsubscribeStore = subscribeToStore(() => {
       const refreshedEvents = getMatchEvents(match.id);
-      applyEventsToState(refreshedEvents);
+      if (refreshedEvents.length > 0) {
+        applyEventsToState(refreshedEvents);
+      }
     });
-
-    // Sondeo periódico a Supabase cada 3 segundos durante el partido para coordinación instantánea
-    const cloudPollInterval = setInterval(() => {
-      syncSharedDataFromCloud(team.id).catch(() => {});
-    }, 3000);
 
     return () => {
       clearInterval(heartbeat);
-      clearInterval(cloudPollInterval);
       unsubscribeStore();
       if (timerRef.current) clearInterval(timerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [match.id, team.id]);
+  }, [match.id]);
+
+  // Sondeo periódico a Supabase SOLO mientras el partido esté en juego o descanso (no en setup para evitar deselecciones)
+  useEffect(() => {
+    if (phase !== 'live' && phase !== 'break') return;
+
+    const cloudPollInterval = setInterval(() => {
+      syncSharedDataFromCloud(team.id).catch(() => {});
+    }, 3000);
+
+    return () => clearInterval(cloudPollInterval);
+  }, [phase, team.id]);
 
   // Formateador MM:SS
   const formatTime = (secs: number) => {
@@ -264,19 +296,79 @@ export function MatchLiveView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isClockRunning, currentPeriod, speedMultiplier, hasLock, halfSeconds, totalMatchSeconds]);
 
-  // Manejadores de alineación inicial (Setup previo al pitido)
+  // Guardar en caliente la convocatoria y alineación en match.records durante la previa
+  const persistPreMatchSetup = (nextPitch: string[], nextUncalled: string[]) => {
+    const preRecords: Record<string, MatchPlayerRecord> = { ...(match.records || {}) };
+    players.forEach((p) => {
+      if (nextUncalled.includes(p.id)) {
+        preRecords[p.id] = {
+          playerId: p.id,
+          status: 'X',
+          isStarter: false,
+          minutes: 0,
+          source: 'manual',
+        };
+      } else {
+        preRecords[p.id] = {
+          playerId: p.id,
+          status: 'J',
+          isStarter: nextPitch.includes(p.id),
+          minutes: 0,
+          source: 'manual',
+        };
+      }
+    });
+    updateMatch(match.id, { records: preRecords });
+  };
+
+  // Alternar titular en pista (Setup previo)
   const toggleStarter = (playerId: string) => {
+    if (uncalled.includes(playerId)) {
+      alert('Este jugador está marcado como ausente (no vino). Pulsa "Asistió" para incluirlo antes de ponerlo de titular.');
+      return;
+    }
+
+    let nextPitch: string[];
+    let nextBench: string[];
+
     if (pitchPlayers.includes(playerId)) {
-      setPitchPlayers((prev) => prev.filter((id) => id !== playerId));
-      setBench((prev) => [...prev, playerId]);
+      nextPitch = pitchPlayers.filter((id) => id !== playerId);
+      nextBench = [...bench, playerId];
     } else {
       if (pitchPlayers.length >= pitchCapacity) {
         alert(`Solo puede haber ${pitchCapacity} jugadores titulares en pista.`);
         return;
       }
-      setBench((prev) => prev.filter((id) => id !== playerId));
-      setPitchPlayers((prev) => [...prev, playerId]);
+      nextPitch = [...pitchPlayers, playerId];
+      nextBench = bench.filter((id) => id !== playerId);
     }
+
+    setPitchPlayers(nextPitch);
+    setBench(nextBench);
+    persistPreMatchSetup(nextPitch, uncalled);
+  };
+
+  // Alternar jugador no vino / ausente (Setup previo)
+  const toggleUncalled = (playerId: string) => {
+    let nextPitch = pitchPlayers;
+    let nextBench = bench;
+    let nextUncalled: string[];
+
+    if (uncalled.includes(playerId)) {
+      // Pasa a disponible en banquillo
+      nextUncalled = uncalled.filter((id) => id !== playerId);
+      nextBench = [...bench, playerId];
+    } else {
+      // Se marca como no vino
+      nextUncalled = [...uncalled, playerId];
+      nextPitch = pitchPlayers.filter((id) => id !== playerId);
+      nextBench = bench.filter((id) => id !== playerId);
+    }
+
+    setPitchPlayers(nextPitch);
+    setBench(nextBench);
+    setUncalled(nextUncalled);
+    persistPreMatchSetup(nextPitch, nextUncalled);
   };
 
   // Pitido inicial del árbitro: inicio oficial del partido
@@ -294,6 +386,9 @@ export function MatchLiveView({
     const selectedStarters = [...pitchPlayers];
     setInitialStarters(selectedStarters);
 
+    // Guardar pre-registros oficiales con status 'X' para ausentes y 'J' para los que vinieron
+    persistPreMatchSetup(selectedStarters, uncalled);
+
     const ev = appendMatchEvent({
       matchId: match.id,
       period: 1,
@@ -309,7 +404,7 @@ export function MatchLiveView({
     setIsClockRunning(true);
     setPhase('live');
     addLog('00:00 · ¡Comienza el partido!');
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   const handleToggleClock = () => {
@@ -342,7 +437,7 @@ export function MatchLiveView({
       setIsClockRunning(true);
       addLog(`${formatTime(sec)} · Reloj en marcha`);
     }
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   // Pitido de fin de la 1ª parte (25 min Pre C / 20 min Debutantes)
@@ -357,8 +452,8 @@ export function MatchLiveView({
       comment: 'Fin de la 1ª parte (Descanso)',
     });
     setEvents((prev) => [...prev, ev]);
-    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte). Siempre permanecen los 5 en pista y puedes hacer cambios.`);
-    flushCloudSync().catch(() => {});
+    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte). Los 5 jugadores permanecen en pista y puedes hacer cambios.`);
+    flushCloudSync().catch(() => { });
   };
 
   // Pitido de inicio de la 2ª parte: reanudación con los 5 jugadores elegidos
@@ -384,7 +479,7 @@ export function MatchLiveView({
 
     setEvents((prev) => [...prev, ev]);
     addLog(`${formatTime(halfSeconds)} · ¡Comienza la 2ª parte!`);
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   // Fin reglamentario del partido
@@ -400,7 +495,7 @@ export function MatchLiveView({
     });
     setEvents((prev) => [...prev, ev]);
     addLog(`${formatTime(sec)} · Fin del partido`);
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   // Sustitución en 2 toques:
@@ -450,12 +545,11 @@ export function MatchLiveView({
     setBench((prev) => prev.map((id) => (id === benchPlayerId ? selectedPitchPlayerId : id)));
 
     addLog(
-      `${formatTime(currentSec)} · ${
-        isAtBreak ? 'Cambio al descanso' : 'Cambio'
+      `${formatTime(currentSec)} · ${isAtBreak ? 'Cambio al descanso' : 'Cambio'
       }: Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`
     );
     setSelectedPitchPlayerId(null);
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   // Gestión de goles
@@ -475,7 +569,7 @@ export function MatchLiveView({
       });
       setEvents((prev) => [...prev, ev]);
       addLog(`${formatTime(matchSecond)} · Gol del rival (${scoreMareo} - ${scoreRival + 1})`);
-      flushCloudSync().catch(() => {});
+      flushCloudSync().catch(() => { });
     }
   };
 
@@ -497,7 +591,7 @@ export function MatchLiveView({
       `${formatTime(matchSecond)} · ¡Gol de Mareo! ${scorer ? scorer.firstName : ''} (${scoreMareo + 1} - ${scoreRival})`
     );
     setIsGoalModalOpen(false);
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
   };
 
   // Finalizar y registrar cómputos en la base de datos
@@ -532,22 +626,24 @@ export function MatchLiveView({
     // Construir records con minutaje verificado y origen 'direct'
     const finalRecords: Record<string, MatchPlayerRecord> = {};
     players.forEach((p) => {
-      const isCalled = !uncalled.includes(p.id);
-      if (isCalled) {
+      const isAbsent = uncalled.includes(p.id);
+      if (isAbsent) {
+        // Marcado como ausente / no vino: status 'X', no computa como jugado
+        finalRecords[p.id] = {
+          playerId: p.id,
+          status: 'X',
+          isStarter: false,
+          minutes: 0,
+          source: 'direct',
+        };
+      } else {
+        // Convocado que asistió: status 'J', minutos computados exactos
         const mins = calc.playerMinutes[p.id] || 0;
         finalRecords[p.id] = {
           playerId: p.id,
           status: 'J',
           isStarter: trueStarters.includes(p.id),
           minutes: mins,
-          source: 'direct', // Origen oficial directo de cronómetro
-        };
-      } else {
-        finalRecords[p.id] = {
-          playerId: p.id,
-          status: 'X',
-          isStarter: false,
-          minutes: 0,
           source: 'direct',
         };
       }
@@ -561,7 +657,7 @@ export function MatchLiveView({
     });
 
     releaseMatchLock(match.id);
-    flushCloudSync().catch(() => {});
+    flushCloudSync().catch(() => { });
     onFinishMatch();
   };
 
@@ -574,6 +670,8 @@ export function MatchLiveView({
 
   // --- RENDER VISTA DE SETUP (PREVIA AL PARTIDO) ---
   if (phase === 'setup') {
+    const isReadyToStart = pitchPlayers.length === pitchCapacity;
+
     return (
       <div className="space-y-4 animate-in fade-in">
         <button
@@ -583,86 +681,239 @@ export function MatchLiveView({
           <ChevronLeft className="w-4 h-4" /> Cancelar y volver
         </button>
 
-        <div className="bg-[var(--card)] p-4 rounded-2xl border border-[var(--line)] shadow-xs">
-          <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="bg-[var(--card)] p-4 rounded-3xl border border-[var(--line)] shadow-xs space-y-4">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
             <div>
               <h2 className="text-xl font-extrabold tracking-tight">
-                Alineación Inicial Titular
+                Convocatoria y Alineación
               </h2>
               <p className="text-xs text-[var(--mute)]">
                 {match.matchType === 'tournament'
                   ? match.tournamentName || 'Torneo'
                   : match.matchType === 'friendly'
-                  ? 'Amistoso'
-                  : `Jornada ${match.round}`}{' '}
+                    ? 'Amistoso'
+                    : `Jornada ${match.round}`}{' '}
                 · {match.isHome ? 'Mareo vs ' : ''}
                 {match.rival}
                 {!match.isHome ? ' vs Mareo' : ''} · Duración: 2 × {getMatchHalfDuration(match, team)} min
               </p>
             </div>
-            <span
-              className={`px-3 py-1 rounded-full text-xs font-extrabold ${
-                pitchPlayers.length === pitchCapacity
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-              }`}
-            >
-              Titulares: {pitchPlayers.length} de {pitchCapacity}
-            </span>
+            <div className="text-right">
+              <span
+                className={`px-3 py-1 rounded-full text-xs font-extrabold inline-block ${
+                  isReadyToStart
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                }`}
+              >
+                Titulares: {pitchPlayers.length}/{pitchCapacity}
+              </span>
+            </div>
           </div>
 
-          <p className="text-xs text-[var(--mute)] mb-4">
-            Selecciona los <b>{pitchCapacity} jugadores titulares</b> que iniciarán en pista cuando el árbitro pite el inicio.
-          </p>
+          <div className="p-3 bg-[var(--bg)] rounded-2xl border border-[var(--line)] text-xs text-[var(--mute)] space-y-1">
+            <p className="font-semibold text-[var(--ink)]">
+              Instrucciones de previa:
+            </p>
+            <ul className="list-disc list-inside space-y-0.5 text-[11px]">
+              <li>Toca un jugador para pasarlo a <b>Titular en pista</b> (máximo {pitchCapacity}).</li>
+              <li>Pulsa <b>&quot;No vino&quot;</b> en los niños ausentes para excluirlos del partido (no afectarán a sus estadísticas ni medias en PDF).</li>
+            </ul>
+          </div>
 
-          <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
-            {players.map((p) => {
-              const isStarter = pitchPlayers.includes(p.id);
+          {/* 1. SECCIÓN TITULARES */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs px-1">
+              <span className="font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+                Titulares en Pista ({pitchPlayers.length} de {pitchCapacity})
+              </span>
+              {pitchPlayers.length < pitchCapacity && (
+                <span className="font-bold text-amber-600 text-[11px]">
+                  Faltan {pitchCapacity - pitchPlayers.length} por elegir
+                </span>
+              )}
+            </div>
 
-              return (
-                <div
-                  key={p.id}
-                  onClick={() => toggleStarter(p.id)}
-                  className={`p-3 rounded-xl border-2 cursor-pointer transition-all flex items-center justify-between gap-2 ${
-                    isStarter
-                      ? 'border-emerald-500 bg-emerald-500/10'
-                      : 'border-[var(--line)] bg-[var(--card)] hover:border-[var(--mute)]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className="w-7 h-7 rounded-lg bg-[var(--bg)] font-bold text-xs flex items-center justify-center">
-                      {p.dorsal ?? '—'}
-                    </span>
-                    <div>
-                      <span className="font-bold text-sm block">{p.fullName}</span>
-                      {team.settings.showPositions && p.position && (
-                        <span className="text-[11px] text-[var(--mute)]">{p.position}</span>
-                      )}
+            {pitchPlayers.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-[var(--line)] text-center text-xs text-[var(--mute)]">
+                Selecciona a los {pitchCapacity} jugadores que empezarán el partido.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {pitchPlayers.map((playerId) => {
+                  const p = players.find((item) => item.id === playerId);
+                  if (!p) return null;
+
+                  return (
+                    <div
+                      key={p.id}
+                      className="p-2.5 rounded-xl border-2 border-emerald-500 bg-emerald-500/10 flex items-center justify-between gap-2 transition-all"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-7 h-7 rounded-lg bg-emerald-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                          {p.dorsal ?? '—'}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="font-bold text-xs block truncate text-[var(--ink)]">
+                            {p.fullName}
+                          </span>
+                          {team.settings.showPositions && p.position && (
+                            <span className="text-[10px] text-[var(--mute)]">{p.position}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={() => toggleStarter(p.id)}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[var(--card)] hover:bg-[var(--bg)] border border-[var(--line)] text-[var(--ink)]"
+                        >
+                          Al banquillo
+                        </button>
+                        <button
+                          onClick={() => toggleUncalled(p.id)}
+                          className="p-1 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-transparent hover:border-rose-200"
+                          title="Marcar como no vino"
+                        >
+                          <UserX className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-
-                  <span
-                    className={`px-3 py-1 rounded-lg text-xs font-bold ${
-                      isStarter
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-[var(--bg)] text-[var(--mute)] border border-[var(--line)]'
-                    }`}
-                  >
-                    {isStarter ? 'Titular en pista' : 'Banquillo'}
-                  </span>
-                </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          <button
-            onClick={handleStartMatch}
-            disabled={!hasLock || pitchPlayers.length !== pitchCapacity}
-            className="w-full mt-4 py-3.5 bg-[var(--red)] disabled:opacity-40 hover:bg-[var(--red-hover)] text-white font-black text-base rounded-2xl flex items-center justify-center gap-2 shadow-md transition-all"
-          >
-            <Play className="w-5 h-5 fill-current" />
-            <span>Pitar inicio del partido</span>
-          </button>
+          {/* 2. SECCIÓN BANQUILLO (CONVOCADOS DISPONIBLES) */}
+          <div className="space-y-2 pt-2 border-t border-[var(--line)]">
+            <div className="flex items-center justify-between text-xs px-1">
+              <span className="font-extrabold uppercase tracking-wider text-[var(--mute)] flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5" />
+                Banquillo / Suplentes Disponibles ({bench.length})
+              </span>
+            </div>
+
+            {bench.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-[var(--line)] text-center text-xs text-[var(--mute)]">
+                No hay suplentes en banquillo.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {bench.map((playerId) => {
+                  const p = players.find((item) => item.id === playerId);
+                  if (!p) return null;
+
+                  return (
+                    <div
+                      key={p.id}
+                      className="p-2.5 rounded-xl border border-[var(--line)] bg-[var(--card)] flex items-center justify-between gap-2 hover:border-[var(--mute)] transition-all"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-7 h-7 rounded-lg bg-[var(--bg)] border border-[var(--line)] text-[var(--mute)] font-bold text-xs flex items-center justify-center shrink-0">
+                          {p.dorsal ?? '—'}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="font-bold text-xs block truncate text-[var(--ink)]">
+                            {p.fullName}
+                          </span>
+                          {team.settings.showPositions && p.position && (
+                            <span className="text-[10px] text-[var(--mute)]">{p.position}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          onClick={() => toggleStarter(p.id)}
+                          disabled={pitchPlayers.length >= pitchCapacity}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white shadow-xs"
+                        >
+                          Titular
+                        </button>
+                        <button
+                          onClick={() => toggleUncalled(p.id)}
+                          className="px-2 py-1 rounded-lg text-[11px] font-bold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 flex items-center gap-1"
+                        >
+                          <UserX className="w-3.5 h-3.5" /> No vino
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3. SECCIÓN NO VINIERON / AUSENTES */}
+          <div className="space-y-2 pt-2 border-t border-[var(--line)]">
+            <div className="flex items-center justify-between text-xs px-1">
+              <span className="font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                <UserX className="w-3.5 h-3.5" />
+                No Vinieron / Ausentes ({uncalled.length})
+              </span>
+              <span className="text-[10px] text-[var(--mute)]">No computan en actas ni promedios</span>
+            </div>
+
+            {uncalled.length === 0 ? (
+              <p className="text-xs text-[var(--mute)] px-1 italic">
+                Todos los jugadores están convocados al partido.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {uncalled.map((playerId) => {
+                  const p = players.find((item) => item.id === playerId);
+                  if (!p) return null;
+
+                  return (
+                    <div
+                      key={p.id}
+                      className="p-2.5 rounded-xl border border-rose-300 dark:border-rose-900/40 bg-rose-500/5 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 opacity-70">
+                        <span className="w-7 h-7 rounded-lg bg-[var(--bg)] font-bold text-xs flex items-center justify-center shrink-0 text-rose-700">
+                          {p.dorsal ?? '—'}
+                        </span>
+                        <div className="min-w-0">
+                          <span className="font-bold text-xs block truncate line-through">
+                            {p.fullName}
+                          </span>
+                          <span className="text-[10px] text-rose-600 font-semibold">Ausente</span>
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={() => toggleUncalled(p.id)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1 shadow-xs"
+                      >
+                        <UserCheck className="w-3.5 h-3.5" /> Asistió
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* BOTÓN PRINCIPAL DE INICIO DEL PARTIDO */}
+          <div className="pt-2">
+            {!isReadyToStart && (
+              <p className="text-xs text-amber-700 dark:text-amber-300 font-bold mb-2 flex items-center justify-center gap-1">
+                <AlertCircle className="w-4 h-4" />
+                Debes seleccionar exactamente {pitchCapacity} titulares en pista (tienes {pitchPlayers.length}).
+              </p>
+            )}
+
+            <button
+              onClick={handleStartMatch}
+              disabled={!hasLock || !isReadyToStart}
+              className="w-full py-4 bg-[var(--red)] disabled:opacity-40 hover:bg-[var(--red-hover)] text-white font-black text-base rounded-2xl flex items-center justify-center gap-2 shadow-lg transition-all"
+            >
+              <Play className="w-5 h-5 fill-current" />
+              <span>Pitar inicio del partido</span>
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -793,11 +1044,10 @@ export function MatchLiveView({
               <>
                 <button
                   onClick={handleToggleClock}
-                  className={`flex-1 py-3 font-extrabold text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-xs ${
-                    isClockRunning
-                      ? 'bg-amber-500 text-white hover:bg-amber-600'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                  }`}
+                  className={`flex-1 py-3 font-extrabold text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-xs ${isClockRunning
+                    ? 'bg-amber-500 text-white hover:bg-amber-600'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                    }`}
                 >
                   {isClockRunning ? (
                     <>
@@ -829,11 +1079,10 @@ export function MatchLiveView({
             <button
               key={s}
               onClick={() => setSpeedMultiplier(s)}
-              className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-colors ${
-                speedMultiplier === s
-                  ? 'bg-[var(--ink)] text-[var(--bg)] border-[var(--ink)]'
-                  : 'bg-[var(--bg)] text-[var(--mute)] border-[var(--line)]'
-              }`}
+              className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-colors ${speedMultiplier === s
+                ? 'bg-[var(--ink)] text-[var(--bg)] border-[var(--ink)]'
+                : 'bg-[var(--bg)] text-[var(--mute)] border-[var(--line)]'
+                }`}
             >
               x{s}
             </button>
@@ -893,11 +1142,10 @@ export function MatchLiveView({
               <button
                 key={p.id}
                 onClick={() => handlePitchPlayerTap(p.id)}
-                className={`w-full p-3 rounded-2xl border-2 text-left flex items-center justify-between gap-3 transition-all ${
-                  isSelected
-                    ? 'border-[var(--gold)] bg-[var(--warnbg)] shadow-md ring-2 ring-[var(--gold)]'
-                    : 'border-emerald-500/60 bg-[var(--card)] hover:border-emerald-500 shadow-xs'
-                }`}
+                className={`w-full p-3 rounded-2xl border-2 text-left flex items-center justify-between gap-3 transition-all ${isSelected
+                  ? 'border-[var(--gold)] bg-[var(--warnbg)] shadow-md ring-2 ring-[var(--gold)]'
+                  : 'border-emerald-500/60 bg-[var(--card)] hover:border-emerald-500 shadow-xs'
+                  }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-300 font-black text-xs flex items-center justify-center shrink-0">
@@ -946,11 +1194,10 @@ export function MatchLiveView({
               <button
                 key={p.id}
                 onClick={() => handleBenchPlayerTap(p.id)}
-                className={`w-full p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
-                  selectedPitchPlayer
-                    ? 'border-amber-400 bg-amber-500/10 hover:bg-amber-500/20 cursor-pointer animate-pulse'
-                    : 'border-[var(--line)] bg-[var(--card)] opacity-90'
-                }`}
+                className={`w-full p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${selectedPitchPlayer
+                  ? 'border-amber-400 bg-amber-500/10 hover:bg-amber-500/20 cursor-pointer animate-pulse'
+                  : 'border-[var(--line)] bg-[var(--card)] opacity-90'
+                  }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span className="w-8 h-8 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-[var(--mute)] font-bold text-xs flex items-center justify-center shrink-0">
@@ -978,6 +1225,28 @@ export function MatchLiveView({
         </div>
       </div>
 
+      {/* Sección NO VINIERON / AUSENTES (Informativa durante el partido) */}
+      {uncalled.length > 0 && (
+        <div className="p-3 bg-[var(--card)] rounded-2xl border border-[var(--line)] text-xs text-[var(--mute)]">
+          <span className="font-bold block mb-1 text-rose-700 dark:text-rose-400 flex items-center gap-1">
+            <ShieldAlert className="w-3.5 h-3.5" /> No vinieron a este partido ({uncalled.length}):
+          </span>
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            {uncalled.map((id) => {
+              const p = players.find((item) => item.id === id);
+              return p ? (
+                <span
+                  key={id}
+                  className="px-2 py-0.5 rounded-lg bg-rose-500/10 text-rose-800 dark:text-rose-300 font-semibold text-[11px]"
+                >
+                  {p.firstName}
+                </span>
+              ) : null;
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Registro de Últimos Movimientos */}
       {eventLog.length > 0 && (
         <div className="bg-[var(--card)] p-3.5 rounded-2xl border border-[var(--line)] shadow-xs">
@@ -1002,18 +1271,20 @@ export function MatchLiveView({
             <p className="text-xs text-[var(--mute)] mb-3">¿Quién marcó el gol? (Opcional)</p>
 
             <div className="space-y-1.5 max-h-56 overflow-y-auto mb-3">
-              {players.map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => handleConfirmMareoGoal(p.id)}
-                  className="w-full p-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] hover:border-emerald-500 text-left text-xs font-bold flex items-center justify-between"
-                >
-                  <span>{p.fullName}</span>
-                  {pitchPlayers.includes(p.id) && (
-                    <span className="text-[10px] text-emerald-600 font-semibold">En pista</span>
-                  )}
-                </button>
-              ))}
+              {players
+                .filter((p) => !uncalled.includes(p.id))
+                .map((p) => (
+                  <button
+                    key={p.id}
+                    onClick={() => handleConfirmMareoGoal(p.id)}
+                    className="w-full p-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] hover:border-emerald-500 text-left text-xs font-bold flex items-center justify-between"
+                  >
+                    <span>{p.fullName}</span>
+                    {pitchPlayers.includes(p.id) && (
+                      <span className="text-[10px] text-emerald-600 font-semibold">En pista</span>
+                    )}
+                  </button>
+                ))}
             </div>
 
             <button
