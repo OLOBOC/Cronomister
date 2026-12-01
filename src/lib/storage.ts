@@ -304,7 +304,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v12_asuncion_f_official';
+  const STORE_VERSION = 'cronomister_v13_asuncion_f_score';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -362,7 +362,7 @@ export function initStore() {
       prevMatches.forEach((pm) => {
         const seedIndex = mergedMatches.findIndex((m) => m.id === pm.id);
         if (seedIndex !== -1) {
-          const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 8;
+          const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 9;
           if (!isPrecOldSeed && Object.keys(pm.records || {}).length > 0) {
             mergedMatches[seedIndex].records = pm.records;
             mergedMatches[seedIndex].status = pm.status;
@@ -488,7 +488,7 @@ export function initStore() {
     console.warn('[initStore] Error sincronizando J8 Asunción:', err);
   }
 
-  // Asegurar que el partido de J9 vs Asunción C.F. "F" figure con el minutaje oficial
+  // Asegurar que el partido de J9 vs Asunción C.F. "F" figure con el resultado oficial 3-3 y minutaje oficial
   try {
     const rawMatches = localStorage.getItem(STORAGE_KEYS.MATCHES);
     if (rawMatches) {
@@ -499,14 +499,17 @@ export function initStore() {
         if (
           (m.id === 'm-prec-9' || (m.round === 9 && m.rival.toLowerCase().includes('asunción') && m.rival.toLowerCase().includes('"f"'))) &&
           seedAsuncionF &&
-          (m.status !== 'finished' || !m.records || Object.values(m.records).every((r) => !r.minutes))
+          (m.status !== 'finished' || m.scoreMareo !== 3 || m.scoreRival !== 3 || !m.records || Object.values(m.records).every((r) => !r.minutes))
         ) {
           matchFixed = true;
+          const hasMinutes = Boolean(m.records && Object.values(m.records).some((r) => r.minutes > 0));
           return {
             ...m,
             status: 'finished' as const,
-            generalNote: m.generalNote || 'Minutaje oficial completado.',
-            records: seedAsuncionF.records,
+            scoreMareo: 3,
+            scoreRival: 3,
+            generalNote: m.generalNote && m.generalNote !== 'Minutaje oficial completado.' ? m.generalNote : 'Empate 3-3.',
+            records: hasMinutes ? m.records : seedAsuncionF.records,
           };
         }
         return m;

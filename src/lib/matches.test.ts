@@ -164,6 +164,8 @@ describe('Gestión y edición de partidos y jugadores', () => {
     const asuncionF = getMatches('team-prec').find((m) => m.id === 'm-prec-9');
     expect(asuncionF).toBeDefined();
     expect(asuncionF?.status).toBe('finished');
+    expect(asuncionF?.scoreMareo).toBe(3);
+    expect(asuncionF?.scoreRival).toBe(3);
     expect(asuncionF?.records['p-1']?.minutes).toBe(50);
     expect(asuncionF?.records['p-2']?.minutes).toBe(50);
     expect(asuncionF?.records['p-4']?.minutes).toBe(37);

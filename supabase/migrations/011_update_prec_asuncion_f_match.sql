@@ -1,5 +1,6 @@
 -- Migration 011: Update Pre C match 9 against Asunción C.F. "F" (round 9, 2026-11-28)
--- Status: finished (preserves existing scoreMareo/scoreRival/generalNote if already recorded)
+-- Result: 3-3 (Mareo 3 - 3 Asunción C.F. "F")
+-- Status: finished
 -- Minutes:
 --   Unai (50) - p-1
 --   Mario (50) - p-2
@@ -24,9 +25,24 @@ SET state = jsonb_set(
           WHEN match_item->>'id' = 'm-prec-9' OR (match_item->>'round' = '9' AND match_item->>'rival' ILIKE '%Asunci%F%') THEN
             jsonb_set(
               jsonb_set(
-                match_item,
-                '{status}',
-                '"finished"'::jsonb,
+                jsonb_set(
+                  jsonb_set(
+                    jsonb_set(
+                      match_item,
+                      '{status}',
+                      '"finished"'::jsonb,
+                      true
+                    ),
+                    '{scoreMareo}',
+                    '3'::jsonb,
+                    true
+                  ),
+                  '{scoreRival}',
+                  '3'::jsonb,
+                  true
+                ),
+                '{generalNote}',
+                '"Empate 3-3."'::jsonb,
                 true
               ),
               '{records}',

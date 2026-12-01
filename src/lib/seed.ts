@@ -205,7 +205,7 @@ export function getInitialSeedData() {
     { round: 6, date: '2026-11-07', rival: 'C.D. Gijón Perchera F.S. "A"', isHome: false, scoreMareo: 3, scoreRival: 0, status: 'finished', generalNote: 'Victoria a domicilio 0-3.' },
     { round: 7, date: '2026-11-14', rival: 'Codema "C"', isHome: true, scoreMareo: 3, scoreRival: 2, status: 'finished', generalNote: 'Victoria 3-2.' },
     { round: 8, date: '2026-11-21', rival: 'Asunción C.F. "C"', isHome: false, status: 'finished', generalNote: 'Minutaje oficial completado.' },
-    { round: 9, date: '2026-11-28', rival: 'Asunción C.F. "F"', isHome: true, status: 'finished', generalNote: 'Minutaje oficial completado.' },
+    { round: 9, date: '2026-11-28', rival: 'Asunción C.F. "F"', isHome: true, scoreMareo: 3, scoreRival: 3, status: 'finished', generalNote: 'Empate 3-3.' },
     { round: 10, date: '2026-12-05', rival: 'Cimadevilla C.F. "A"', isHome: false, status: 'scheduled' },
     { round: 11, date: '2026-12-12', rival: 'Fabril C.D. "B"', isHome: true, status: 'scheduled' },
     { round: 12, date: '2026-12-19', rival: 'S.D.At. Camocha "B"', isHome: false, status: 'scheduled' },
