@@ -304,7 +304,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v11_asuncion_c_and_live_match_sync';
+  const STORE_VERSION = 'cronomister_v12_asuncion_f_official';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -486,6 +486,38 @@ export function initStore() {
     }
   } catch (err) {
     console.warn('[initStore] Error sincronizando J8 Asunción:', err);
+  }
+
+  // Asegurar que el partido de J9 vs Asunción C.F. "F" figure con el minutaje oficial
+  try {
+    const rawMatches = localStorage.getItem(STORAGE_KEYS.MATCHES);
+    if (rawMatches) {
+      const currentMatches: Match[] = JSON.parse(rawMatches);
+      const seedAsuncionF = getInitialSeedData().matches.find((m) => m.id === 'm-prec-9');
+      let matchFixed = false;
+      const fixed = currentMatches.map((m) => {
+        if (
+          (m.id === 'm-prec-9' || (m.round === 9 && m.rival.toLowerCase().includes('asunción') && m.rival.toLowerCase().includes('"f"'))) &&
+          seedAsuncionF &&
+          (m.status !== 'finished' || !m.records || Object.values(m.records).every((r) => !r.minutes))
+        ) {
+          matchFixed = true;
+          return {
+            ...m,
+            status: 'finished' as const,
+            generalNote: m.generalNote || 'Minutaje oficial completado.',
+            records: seedAsuncionF.records,
+          };
+        }
+        return m;
+      });
+      if (matchFixed) {
+        localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(fixed));
+        scheduleCloudSync(STORAGE_KEYS.MATCHES);
+      }
+    }
+  } catch (err) {
+    console.warn('[initStore] Error sincronizando J9 Asunción F:', err);
   }
 
   // Escuchar cambios de otras pestañas

@@ -581,4 +581,38 @@ describe('Minute Engine - Event Based Calculation', () => {
     expect(kpis.averageMinutesPerMatch).toBe(45); // (40 + 50) / 2 = 45
     expect(kpis.percentMatchTime).toBe(0.9); // 45 / 50 = 90%
   });
+
+  it('calcula minutos exactos de Pre C contra Asunción F en J9 (250 min totales)', () => {
+    const asuncionFMatch = {
+      id: 'm-prec-9',
+      date: '2026-11-28',
+      isFinished: true,
+      records: {
+        'p-1': { playerId: 'p-1', status: 'J' as const, isStarter: false, minutes: 50, source: 'manual' as const },
+        'p-2': { playerId: 'p-2', status: 'J' as const, isStarter: false, minutes: 50, source: 'manual' as const },
+        'p-3': { playerId: 'p-3', status: 'J' as const, isStarter: false, minutes: 27, source: 'manual' as const },
+        'p-4': { playerId: 'p-4', status: 'J' as const, isStarter: false, minutes: 37, source: 'manual' as const },
+        'p-5': { playerId: 'p-5', status: 'J' as const, isStarter: false, minutes: 24, source: 'manual' as const },
+        'p-6': { playerId: 'p-6', status: 'J' as const, isStarter: false, minutes: 32, source: 'manual' as const },
+        'p-7': { playerId: 'p-7', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+        'p-8': { playerId: 'p-8', status: 'J' as const, isStarter: false, minutes: 27, source: 'manual' as const },
+        'p-9': { playerId: 'p-9', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+        'p-10': { playerId: 'p-10', status: 'J' as const, isStarter: false, minutes: 3, source: 'manual' as const },
+        'p-11': { playerId: 'p-11', status: 'X' as const, isStarter: false, minutes: 0, source: 'manual' as const },
+      },
+    };
+
+    expect(calculatePlayerKPIs('p-1', [asuncionFMatch], [], 50).totalMinutes).toBe(50);
+    expect(calculatePlayerKPIs('p-2', [asuncionFMatch], [], 50).totalMinutes).toBe(50);
+    expect(calculatePlayerKPIs('p-4', [asuncionFMatch], [], 50).totalMinutes).toBe(37);
+    expect(calculatePlayerKPIs('p-6', [asuncionFMatch], [], 50).totalMinutes).toBe(32);
+    expect(calculatePlayerKPIs('p-3', [asuncionFMatch], [], 50).totalMinutes).toBe(27);
+    expect(calculatePlayerKPIs('p-8', [asuncionFMatch], [], 50).totalMinutes).toBe(27);
+    expect(calculatePlayerKPIs('p-5', [asuncionFMatch], [], 50).totalMinutes).toBe(24);
+    expect(calculatePlayerKPIs('p-10', [asuncionFMatch], [], 50).totalMinutes).toBe(3);
+
+    const salvadorKpis = calculatePlayerKPIs('p-7', [asuncionFMatch], [], 50);
+    expect(salvadorKpis.matchesAttended).toBe(0);
+    expect(salvadorKpis.totalMinutes).toBe(0);
+  });
 });

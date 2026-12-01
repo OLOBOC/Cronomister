@@ -119,7 +119,7 @@ export function MatchLiveView({
 
       // Los jugadores actualmente en pista según la cadena de eventos
       const onPitchSet = new Set(calc.activeOnPitch);
-      let currentOnPitch = Array.from(onPitchSet);
+      const currentOnPitch = Array.from(onPitchSet);
 
       // Garantizar que SIEMPRE haya exactamente pitchCapacity (5) jugadores en pista si hubo titulares
       if (currentOnPitch.length < pitchCapacity && startersFromEvent.length >= pitchCapacity) {

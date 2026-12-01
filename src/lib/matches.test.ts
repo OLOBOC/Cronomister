@@ -159,4 +159,21 @@ describe('Gestión y edición de partidos y jugadores', () => {
     expect(martinDebaRecord).toBeDefined();
     expect(martinDebaRecord?.status).toBe('S');
   });
+
+  it('carga los minutos oficiales de Pre C contra Asunción C.F. "F" (J9)', () => {
+    const asuncionF = getMatches('team-prec').find((m) => m.id === 'm-prec-9');
+    expect(asuncionF).toBeDefined();
+    expect(asuncionF?.status).toBe('finished');
+    expect(asuncionF?.records['p-1']?.minutes).toBe(50);
+    expect(asuncionF?.records['p-2']?.minutes).toBe(50);
+    expect(asuncionF?.records['p-4']?.minutes).toBe(37);
+    expect(asuncionF?.records['p-6']?.minutes).toBe(32);
+    expect(asuncionF?.records['p-3']?.minutes).toBe(27);
+    expect(asuncionF?.records['p-8']?.minutes).toBe(27);
+    expect(asuncionF?.records['p-5']?.minutes).toBe(24);
+    expect(asuncionF?.records['p-10']?.minutes).toBe(3);
+    expect(asuncionF?.records['p-7']?.status).toBe('X');
+    expect(asuncionF?.records['p-9']?.status).toBe('X');
+    expect(asuncionF?.records['p-11']?.status).toBe('X');
+  });
 });
