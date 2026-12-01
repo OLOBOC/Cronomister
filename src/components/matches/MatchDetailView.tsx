@@ -1,6 +1,6 @@
 ﻿'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Match, Team, Player, UserProfile } from '@/types';
 import {
   ChevronLeft,
@@ -10,10 +10,11 @@ import {
   MessageSquare,
   Clock,
   Settings2,
+  RotateCcw,
 } from 'lucide-react';
 import { ManualMinutesModal } from './ManualMinutesModal';
 import { EditMatchModal } from './EditMatchModal';
-import { updateMatch, getMatchTotalDuration } from '@/lib/storage';
+import { updateMatch, getMatchTotalDuration, flushCloudSync, resetMatchToScheduled } from '@/lib/storage';
 import { MINUTES_SOURCE_LABELS } from '@/lib/terminology';
 
 interface MatchDetailViewProps {
@@ -37,16 +38,39 @@ export function MatchDetailView({
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [generalNote, setGeneralNote] = useState(match.generalNote || '');
+  const [noteError, setNoteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGeneralNote(match.generalNote || '');
+  }, [match.id, match.generalNote]);
 
   const totalDuration = getMatchTotalDuration(match, team);
   const recordsList = Object.values(match.records || {});
   const playedRecords = recordsList.filter((r) => r.status === 'J');
+  const totalPlayedMinutes = playedRecords.reduce((acc, r) => acc + (r.minutes || 0), 0);
 
   const maxMinutes = Math.max(1, ...playedRecords.map((r) => r.minutes));
 
   const handleNoteBlur = () => {
-    updateMatch(match.id, { generalNote });
-    onRefresh();
+    if (generalNote === (match.generalNote || '')) return;
+    setNoteError(null);
+    try {
+      updateMatch(match.id, { generalNote });
+      flushCloudSync().catch(() => {});
+      onRefresh();
+    } catch (err: unknown) {
+      setNoteError(err instanceof Error ? err.message : 'No se pudo guardar la anotación');
+    }
+  };
+
+  const handleResetTestMatch = () => {
+    try {
+      resetMatchToScheduled(match.id);
+      flushCloudSync().catch(() => {});
+      onRefresh();
+    } catch (err: unknown) {
+      setNoteError(err instanceof Error ? err.message : 'No se pudo reiniciar el partido de prueba');
+    }
   };
 
   const formattedDate = match.date.split('-').reverse().join('/');
@@ -146,7 +170,21 @@ export function MatchDetailView({
             placeholder="Observaciones tácticas, incidencias, arbitraje..."
             className="w-full px-3 py-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] text-xs text-[var(--ink)]"
           />
+          {noteError && (
+            <p role="alert" className="text-[11px] font-semibold text-rose-600 mt-1">{noteError}</p>
+          )}
         </div>
+
+        {match.id === 'm-prec-prueba' && (match.status === 'finished' || recordsList.length > 0) && (
+          <button
+            type="button"
+            onClick={handleResetTestMatch}
+            className="w-full py-2 px-3 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-amber-100 dark:hover:bg-amber-950/50 transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reiniciar partido de prueba a pendiente</span>
+          </button>
+        )}
       </div>
 
       {/* Minutos por jugador en este partido */}
@@ -156,7 +194,9 @@ export function MatchDetailView({
             <Clock className="w-4 h-4 text-[var(--red)]" />
             <span>Minutos disputados ({playedRecords.length} jugadores)</span>
           </h3>
-          <span className="text-xs text-[var(--mute)]">Máx. {totalDuration} min</span>
+          <span className="text-xs text-[var(--mute)]">
+            Máx. {totalDuration} min{totalPlayedMinutes > 0 ? ` · Total ${totalPlayedMinutes} min` : ''}
+          </span>
         </div>
 
         {playedRecords.length === 0 ? (
@@ -212,28 +252,32 @@ export function MatchDetailView({
         )}
       </div>
 
-      {/* Modal de edición manual */}
-      <ManualMinutesModal
-        isOpen={isManualModalOpen}
-        onClose={() => setIsManualModalOpen(false)}
-        match={match}
-        team={team}
-        players={players}
-        onSaved={onRefresh}
-      />
+      {/* Modal de edición manual (montado solo al abrir para reflejar siempre los datos actuales) */}
+      {isManualModalOpen && (
+        <ManualMinutesModal
+          isOpen={isManualModalOpen}
+          onClose={() => setIsManualModalOpen(false)}
+          match={match}
+          team={team}
+          players={players}
+          onSaved={onRefresh}
+        />
+      )}
 
       {/* Modal de edición completa de partido */}
-      <EditMatchModal
-        isOpen={isEditModalOpen}
-        onClose={() => setIsEditModalOpen(false)}
-        match={match}
-        team={team}
-        onSaved={onRefresh}
-        onDeleted={() => {
-          onRefresh();
-          onBack();
-        }}
-      />
+      {isEditModalOpen && (
+        <EditMatchModal
+          isOpen={isEditModalOpen}
+          onClose={() => setIsEditModalOpen(false)}
+          match={match}
+          team={team}
+          onSaved={onRefresh}
+          onDeleted={() => {
+            onRefresh();
+            onBack();
+          }}
+        />
+      )}
     </div>
   );
 }

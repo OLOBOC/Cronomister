@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { Match, Player, Team, MatchStatus } from '@/types';
 import { X, Check, Clock } from 'lucide-react';
-import { updateMatchRosterManual, updateMatch, getMatchTotalDuration } from '@/lib/storage';
+import { saveMatchManualActa, getMatchTotalDuration, flushCloudSync } from '@/lib/storage';
 import { CONVOCATION_LABELS } from '@/lib/terminology';
 
 interface ManualMinutesModalProps {
@@ -38,12 +38,18 @@ export function ManualMinutesModal({
     return initial;
   });
 
-  const [matchStatus, setMatchStatus] = useState<MatchStatus>(match.status || 'scheduled');
+  const hasAnyInitialMinutes = Object.values(match.records || {}).some(
+    (r) => r.status === 'J' && (r.minutes || 0) > 0
+  );
+  const [matchStatus, setMatchStatus] = useState<MatchStatus>(
+    match.status === 'finished' || hasAnyInitialMinutes ? 'finished' : 'scheduled'
+  );
   const [hasScore, setHasScore] = useState<boolean>(
     match.scoreMareo !== undefined && match.scoreRival !== undefined
   );
   const [scoreMareo, setScoreMareo] = useState(match.scoreMareo ?? 0);
   const [scoreRival, setScoreRival] = useState(match.scoreRival ?? 0);
+  const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
@@ -52,37 +58,56 @@ export function ManualMinutesModal({
     field: 'status' | 'isStarter' | 'minutes',
     value: string | number | boolean
   ) => {
-    setRecords((prev) => ({
-      ...prev,
-      [playerId]: {
-        ...prev[playerId],
-        [field]: field === 'minutes' ? Math.max(0, Math.min(totalDuration, Number(value) || 0)) : value,
-      },
-    }));
+    setRecords((prev) => {
+      const nextMinutes =
+        field === 'minutes'
+          ? Math.max(0, Math.min(totalDuration, Number(value) || 0))
+          : field === 'status' && value === 'X'
+          ? 0
+          : prev[playerId].minutes;
+      const nextIsStarter =
+        field === 'status' && value === 'X'
+          ? false
+          : field === 'isStarter'
+          ? Boolean(value)
+          : prev[playerId].isStarter;
+      const next = {
+        ...prev,
+        [playerId]: {
+          ...prev[playerId],
+          [field]: field === 'minutes' ? nextMinutes : value,
+          minutes: nextMinutes,
+          isStarter: nextIsStarter,
+        },
+      };
+      if (Object.values(next).some((r) => r.status === 'J' && r.minutes > 0)) {
+        setMatchStatus('finished');
+      }
+      return next;
+    });
   };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
 
-    // Guardar marcador y estado
-    updateMatch(match.id, {
-      scoreMareo: hasScore && matchStatus === 'finished' ? scoreMareo : null,
-      scoreRival: hasScore && matchStatus === 'finished' ? scoreRival : null,
-      status: matchStatus,
-    });
+    try {
+      const anyMinutes = Object.values(records).some((r) => r.status === 'J' && r.minutes > 0);
+      const effectiveStatus: MatchStatus = anyMinutes || hasScore ? 'finished' : matchStatus;
 
-    // Guardar minutos de cada jugador con origen 'manual'
-    Object.entries(records).forEach(([playerId, rec]) => {
-      updateMatchRosterManual(match.id, playerId, {
-        status: rec.status,
-        isStarter: rec.isStarter,
-        minutes: rec.status === 'J' ? rec.minutes : 0,
-        source: 'manual', // Auditoría obligatoria
+      saveMatchManualActa(match.id, {
+        status: effectiveStatus,
+        scoreMareo: hasScore && effectiveStatus === 'finished' ? scoreMareo : null,
+        scoreRival: hasScore && effectiveStatus === 'finished' ? scoreRival : null,
+        records,
       });
-    });
 
-    if (onSaved) onSaved();
-    onClose();
+      flushCloudSync().catch(() => {});
+      if (onSaved) onSaved();
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'No se pudieron guardar los cambios del acta');
+    }
   };
 
   return (
@@ -105,6 +130,11 @@ export function ManualMinutesModal({
         </div>
 
         <form onSubmit={handleSave} className="space-y-4">
+          {error && (
+            <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs font-semibold text-rose-800 dark:text-rose-200">
+              {error}
+            </div>
+          )}
           {/* Selector de estado */}
           <div className="grid grid-cols-2 gap-2">
             <button

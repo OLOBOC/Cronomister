@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calculateMinutesFromEvents, calculatePlayerKPIs } from './minuteEngine';
+import { calculateMinutesFromEvents, calculatePlayerKPIs, recoverLiveClockSecond } from './minuteEngine';
 import { MatchEvent, MatchPlayerRecord } from '@/types';
 
 describe('Minute Engine - Event Based Calculation', () => {
@@ -614,5 +614,116 @@ describe('Minute Engine - Event Based Calculation', () => {
     const salvadorKpis = calculatePlayerKPIs('p-7', [asuncionFMatch], [], 50);
     expect(salvadorKpis.matchesAttended).toBe(0);
     expect(salvadorKpis.totalMinutes).toBe(0);
+  });
+
+  it('recupera el segundo real del cronómetro en vivo sin reiniciarlo y gestiona descanso + cambios en 2ª parte', () => {
+    const baseMs = new Date('2026-12-01T12:00:00.000Z').getTime();
+    const halfSec = 120; // 2 min por parte (como el partido "de prueba")
+    const totalSec = 240; // 4 min totales
+
+    // 1. Inicio de 1ª parte con 5 titulares (p1..p5)
+    const events: MatchEvent[] = [
+      {
+        id: 'ev-1',
+        matchId: 'm-prec-prueba',
+        period: 1,
+        type: 'MATCH_START',
+        starterPlayerIds: ['p-1', 'p-2', 'p-3', 'p-4', 'p-5'],
+        matchSecond: 0,
+        realTimestamp: new Date(baseMs).toISOString(),
+        createdBy: 'Entrenador',
+      },
+    ];
+
+    // Al cabo de 35 segundos reales, el reloj recuperado debe marcar 35 (NUNCA volver a 0)
+    expect(recoverLiveClockSecond(events, halfSec, totalSec, baseMs + 35_000, 1)).toBe(35);
+
+    // 2. Cambio en 1ª parte en segundo 60 (sale p-5, entra p-6)
+    events.push({
+      id: 'ev-2',
+      matchId: 'm-prec-prueba',
+      period: 1,
+      type: 'SUBSTITUTION',
+      playerOutId: 'p-5',
+      playerInId: 'p-6',
+      matchSecond: 60,
+      realTimestamp: new Date(baseMs + 60_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+
+    // 3. Descanso automático en segundo 120: el reloj debe quedar clavado en 120
+    events.push({
+      id: 'ev-3',
+      matchId: 'm-prec-prueba',
+      period: 1,
+      type: 'HALF_END',
+      matchSecond: 120,
+      realTimestamp: new Date(baseMs + 120_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+    expect(recoverLiveClockSecond(events, halfSec, totalSec, baseMs + 180_000, 1)).toBe(120);
+
+    // 4. Cambio durante el descanso en segundo 120 (sale p-4, entra p-8)
+    events.push({
+      id: 'ev-4',
+      matchId: 'm-prec-prueba',
+      period: 2,
+      type: 'SUBSTITUTION',
+      playerOutId: 'p-4',
+      playerInId: 'p-8',
+      matchSecond: 120,
+      realTimestamp: new Date(baseMs + 150_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+
+    // 5. Inicio de 2ª parte en segundo 120; 45 segundos después el reloj debe marcar 165
+    events.push({
+      id: 'ev-5',
+      matchId: 'm-prec-prueba',
+      period: 2,
+      type: 'SECOND_HALF_START',
+      matchSecond: 120,
+      realTimestamp: new Date(baseMs + 180_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+    expect(recoverLiveClockSecond(events, halfSec, totalSec, baseMs + 225_000, 1)).toBe(165);
+
+    // 6. Cambio en 2ª parte en segundo 180 (sale p-3, entra p-10)
+    events.push({
+      id: 'ev-6',
+      matchId: 'm-prec-prueba',
+      period: 2,
+      type: 'SUBSTITUTION',
+      playerOutId: 'p-3',
+      playerInId: 'p-10',
+      matchSecond: 180,
+      realTimestamp: new Date(baseMs + 240_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+
+    // 7. Fin del partido en segundo 240
+    events.push({
+      id: 'ev-7',
+      matchId: 'm-prec-prueba',
+      period: 2,
+      type: 'MATCH_END',
+      matchSecond: 240,
+      realTimestamp: new Date(baseMs + 300_000).toISOString(),
+      createdBy: 'Entrenador',
+    });
+
+    const result = calculateMinutesFromEvents(events, []);
+    expect(result.playerSeconds['p-1']).toBe(240); // 4 min
+    expect(result.playerSeconds['p-2']).toBe(240); // 4 min
+    expect(result.playerSeconds['p-3']).toBe(180); // 3 min
+    expect(result.playerSeconds['p-4']).toBe(120); // 2 min
+    expect(result.playerSeconds['p-5']).toBe(60);  // 1 min
+    expect(result.playerSeconds['p-6']).toBe(180); // 3 min
+    expect(result.playerSeconds['p-8']).toBe(120); // 2 min
+    expect(result.playerSeconds['p-10']).toBe(60); // 1 min
+
+    // Suma total: 5 en pista * 4 min = 20 min (1200 segundos exactos)
+    const totalPlayerSecs = Object.values(result.playerSeconds).reduce((acc, s) => acc + s, 0);
+    expect(totalPlayerSecs).toBe(1200);
   });
 });

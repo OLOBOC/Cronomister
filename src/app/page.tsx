@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   initStore,
   subscribeToStore,
@@ -41,11 +41,13 @@ export default function Home() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [cloudSyncError, setCloudSyncErrorState] = useState<string | null>(null);
 
-  // Estados principales de navegación
+  // Estados principales de navegación (por ID para mantener siempre los datos frescos del store)
   const [currentTab, setCurrentTab] = useState<'resumen' | 'entreno' | 'partidos' | 'jugadores'>('resumen');
-  const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null);
-  const [selectedMatch, setSelectedMatch] = useState<Match | null>(null);
-  const [activeLiveMatch, setActiveLiveMatch] = useState<Match | null>(null);
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
+  const [activeLiveMatchId, setActiveLiveMatchId] = useState<string | null>(null);
+  const activeLiveMatchIdRef = useRef<string | null>(null);
+  activeLiveMatchIdRef.current = activeLiveMatchId;
 
   // Modales
   const [isTeamSelectorOpen, setIsTeamSelectorOpen] = useState(false);
@@ -107,9 +109,9 @@ export default function Home() {
       .then(() => syncDataFromStore())
       .catch((error: unknown) => setCloudSyncErrorState((error as Error).message));
 
-    // Polling rápido cada 3.5 segundos mientras la ventana esté visible
+    // Polling rápido cada 3.5 segundos mientras la ventana esté visible (no interfiere con el cronómetro en vivo)
     const dataRefreshInterval = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible' || activeLiveMatchIdRef.current) return;
       syncAttendanceFromCloud()
         .then(() => syncDataFromStore())
         .catch((error: unknown) => setCloudSyncErrorState((error as Error).message));
@@ -160,10 +162,14 @@ export default function Home() {
     logoutUser();
     setIsLoggedIn(false);
     setCurrentUserState(null);
-    setSelectedPlayer(null);
-    setSelectedMatch(null);
-    setActiveLiveMatch(null);
+    setSelectedPlayerId(null);
+    setSelectedMatchId(null);
+    setActiveLiveMatchId(null);
   };
+
+  const selectedPlayer = selectedPlayerId ? players.find((p) => p.id === selectedPlayerId) ?? null : null;
+  const selectedMatch = selectedMatchId ? matches.find((m) => m.id === selectedMatchId) ?? null : null;
+  const activeLiveMatch = activeLiveMatchId ? matches.find((m) => m.id === activeLiveMatchId) ?? null : null;
 
   if (!isClient) {
     return (
@@ -207,9 +213,9 @@ export default function Home() {
   // Manejador de cambio de equipo
   const handleSelectTeam = (teamId: string) => {
     setCurrentTeamId(teamId);
-    setSelectedPlayer(null);
-    setSelectedMatch(null);
-    setActiveLiveMatch(null);
+    setSelectedPlayerId(null);
+    setSelectedMatchId(null);
+    setActiveLiveMatchId(null);
     syncDataFromStore();
     syncAttendanceFromCloud(teamId)
       .then(() => syncDataFromStore())
@@ -225,9 +231,9 @@ export default function Home() {
         currentTab={currentTab}
         onTabChange={(tab) => {
           setCurrentTab(tab);
-          setSelectedPlayer(null);
-          setSelectedMatch(null);
-          setActiveLiveMatch(null);
+          setSelectedPlayerId(null);
+          setSelectedMatchId(null);
+          setActiveLiveMatchId(null);
         }}
         onOpenTeamSelector={() => setIsTeamSelectorOpen(true)}
         onOpenTeamSettings={() => setIsTeamSettingsOpen(true)}
@@ -252,9 +258,9 @@ export default function Home() {
             team={currentTeam}
             players={players}
             currentUser={currentUser}
-            onExit={() => setActiveLiveMatch(null)}
+            onExit={() => setActiveLiveMatchId(null)}
             onFinishMatch={() => {
-              setActiveLiveMatch(null);
+              setActiveLiveMatchId(null);
               syncDataFromStore();
             }}
           />
@@ -268,7 +274,7 @@ export default function Home() {
             attendance={attendance}
             notes={notes}
             currentUser={currentUser}
-            onBack={() => setSelectedPlayer(null)}
+            onBack={() => setSelectedPlayerId(null)}
             onRefresh={syncDataFromStore}
           />
         ) : selectedMatch ? (
@@ -277,9 +283,9 @@ export default function Home() {
             match={selectedMatch}
             team={currentTeam}
             players={players}
-            onBack={() => setSelectedMatch(null)}
+            onBack={() => setSelectedMatchId(null)}
             onPlayLive={() => {
-              setActiveLiveMatch(selectedMatch);
+              setActiveLiveMatchId(selectedMatch.id);
             }}
             onRefresh={syncDataFromStore}
           />
@@ -292,9 +298,9 @@ export default function Home() {
             attendance={attendance}
             currentUser={currentUser}
             onNavigateTab={(tab) => setCurrentTab(tab)}
-            onSelectMatchForLive={(m) => setActiveLiveMatch(m)}
+            onSelectMatchForLive={(m) => setActiveLiveMatchId(m.id)}
             onOpenSettings={() => setIsTeamSettingsOpen(true)}
-            onSelectPlayer={(p) => setSelectedPlayer(p)}
+            onSelectPlayer={(p) => setSelectedPlayerId(p.id)}
           />
         ) : currentTab === 'entreno' ? (
           /* Pestaña ENTRENO */
@@ -304,7 +310,7 @@ export default function Home() {
           <MatchListView
             team={currentTeam}
             matches={matches}
-            onSelectMatch={(m) => setSelectedMatch(m)}
+            onSelectMatch={(m) => setSelectedMatchId(m.id)}
             onRefresh={syncDataFromStore}
           />
         ) : (
@@ -315,7 +321,7 @@ export default function Home() {
             matches={matches}
             attendance={attendance}
             currentUser={currentUser}
-            onSelectPlayer={(p) => setSelectedPlayer(p)}
+            onSelectPlayer={(p) => setSelectedPlayerId(p.id)}
             onRefresh={syncDataFromStore}
           />
         )}

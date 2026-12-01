@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { Match, Team, MatchType } from '@/types';
 import { Plus, Calendar, ChevronRight, X, Trophy, Medal, Users2 } from 'lucide-react';
-import { addMatch } from '@/lib/storage';
+import { addMatch, flushCloudSync } from '@/lib/storage';
 
 interface MatchListViewProps {
   team: Team;
@@ -28,27 +28,34 @@ export function MatchListView({
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [rival, setRival] = useState('');
   const [isHome, setIsHome] = useState(true);
+  const [createError, setCreateError] = useState<string | null>(null);
 
   const handleCreateMatch = (e: React.FormEvent) => {
     e.preventDefault();
     if (!rival.trim()) return;
+    setCreateError(null);
 
-    addMatch(
-      {
-        round: Number(round) || matches.length + 1,
-        date,
-        rival: rival.trim(),
-        isHome,
-        matchType,
-        tournamentName: matchType === 'tournament' ? tournamentName.trim() : undefined,
-      },
-      team.id
-    );
+    try {
+      addMatch(
+        {
+          round: Number(round) || matches.length + 1,
+          date,
+          rival: rival.trim(),
+          isHome,
+          matchType,
+          tournamentName: matchType === 'tournament' ? tournamentName.trim() : undefined,
+        },
+        team.id
+      );
 
-    setRival('');
-    setTournamentName('');
-    setIsAddModalOpen(false);
-    onRefresh();
+      flushCloudSync().catch(() => {});
+      setRival('');
+      setTournamentName('');
+      setIsAddModalOpen(false);
+      onRefresh();
+    } catch (err: unknown) {
+      setCreateError(err instanceof Error ? err.message : 'Error al crear el partido');
+    }
   };
 
   // Filtrado de partidos
@@ -368,6 +375,12 @@ export function MatchListView({
                   />
                 </label>
               </div>
+
+              {createError && (
+                <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-rose-800 dark:text-rose-200 text-xs font-semibold">
+                  {createError}
+                </div>
+              )}
 
               <button
                 type="submit"

@@ -23,6 +23,7 @@ import {
   releaseMatchLock,
   appendMatchEvent,
   getMatchEvents,
+  clearMatchEvents,
   updateMatch,
   getMatchHalfDuration,
   subscribeToStore,
@@ -30,7 +31,7 @@ import {
   flushCloudSync,
 } from '@/lib/storage';
 import { hasPermission } from '@/lib/permissions';
-import { calculateMinutesFromEvents } from '@/lib/minuteEngine';
+import { calculateMinutesFromEvents, recoverLiveClockSecond } from '@/lib/minuteEngine';
 
 interface MatchLiveViewProps {
   match: Match;
@@ -86,13 +87,63 @@ export function MatchLiveView({
   // Logs visuales
   const [eventLog, setEventLog] = useState<string[]>([]);
 
-  // Referencias para el temporizador resistente a suspensión / apagado de pantalla
+  // Referencias para el temporizador resistente a suspensión / apagado de pantalla y evitar resets de estado
   const lastTickTimeRef = useRef<number>(Date.now());
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const phaseRef = useRef<'setup' | 'live' | 'break' | 'finished'>(phase);
+  const currentPeriodRef = useRef<1 | 2>(currentPeriod);
+  const isClockRunningRef = useRef<boolean>(isClockRunning);
+  const matchSecondRef = useRef<number>(matchSecond);
+  const speedMultiplierRef = useRef<number>(speedMultiplier);
+  const hasLockRef = useRef<boolean>(hasLock);
+  const initialStartersRef = useRef<string[]>(initialStarters);
+  const uncalledRef = useRef<string[]>(uncalled);
+  const lastAppliedEventIdsRef = useRef<string>('');
+  const periodEndTriggeredRef = useRef<1 | 2 | null>(null);
+  const scoreMareoRef = useRef<number>(scoreMareo);
+  const scoreRivalRef = useRef<number>(scoreRival);
+
+  phaseRef.current = phase;
+  currentPeriodRef.current = currentPeriod;
+  isClockRunningRef.current = isClockRunning;
+  speedMultiplierRef.current = speedMultiplier;
+  hasLockRef.current = hasLock;
+  initialStartersRef.current = initialStarters;
+  uncalledRef.current = uncalled;
+  scoreMareoRef.current = scoreMareo;
+  scoreRivalRef.current = scoreRival;
 
   const addLog = (msg: string) => {
     setEventLog((prev) => [msg, ...prev.slice(0, 20)]);
   };
+
+  const buildRecordsFromEvents = useCallback(
+    (finalEvents: MatchEvent[], trueStarters: string[], finalSec: number, absentIds: string[]) => {
+      const calc = calculateMinutesFromEvents(finalEvents, trueStarters, finalSec);
+      const finalRecords: Record<string, MatchPlayerRecord> = {};
+      players.forEach((p) => {
+        if (absentIds.includes(p.id)) {
+          finalRecords[p.id] = {
+            playerId: p.id,
+            status: 'X',
+            isStarter: false,
+            minutes: 0,
+            source: 'direct',
+          };
+        } else {
+          finalRecords[p.id] = {
+            playerId: p.id,
+            status: 'J',
+            isStarter: trueStarters.includes(p.id),
+            minutes: calc.playerMinutes[p.id] || 0,
+            source: 'direct',
+          };
+        }
+      });
+      return finalRecords;
+    },
+    [players]
+  );
 
   // Reconstrucción determinista del estado del partido a partir de la lista ordenada de eventos
   const applyEventsToState = useCallback(
@@ -103,15 +154,33 @@ export function MatchLiveView({
         return;
       }
 
+      lastAppliedEventIdsRef.current = loadedEvents.map((e) => e.id).join('|');
       setEvents(loadedEvents);
+
+      // Recuperar los ausentes desde match.records y estado actual para que nunca vuelvan al banquillo
+      const absentFromRecords = Object.values(match.records || {})
+        .filter((r) => r.status === 'X')
+        .map((r) => r.playerId);
+      const effectiveUncalled = Array.from(new Set([...uncalledRef.current, ...absentFromRecords]));
+      if (effectiveUncalled.length !== uncalledRef.current.length) {
+        uncalledRef.current = effectiveUncalled;
+        setUncalled(effectiveUncalled);
+      }
 
       // Recuperar los 5 titulares iniciales del evento MATCH_START si existe
       const startEv = loadedEvents.find((e) => e.type === 'MATCH_START');
-      const startersFromEvent = startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
-        ? startEv.starterPlayerIds
-        : initialStarters;
+      const startersFromRecords = Object.values(match.records || {})
+        .filter((r) => r.isStarter && r.status === 'J')
+        .map((r) => r.playerId);
+      const startersFromEvent =
+        startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
+          ? startEv.starterPlayerIds
+          : initialStartersRef.current.length > 0
+            ? initialStartersRef.current
+            : startersFromRecords;
 
       if (startersFromEvent.length > 0) {
+        initialStartersRef.current = startersFromEvent;
         setInitialStarters(startersFromEvent);
       }
 
@@ -132,51 +201,96 @@ export function MatchLiveView({
       }
 
       setPitchPlayers(currentOnPitch);
-      setBench(players.filter((p) => !onPitchSet.has(p.id) && !uncalled.includes(p.id)).map((p) => p.id));
+      setBench(
+        players
+          .filter((p) => !onPitchSet.has(p.id) && !effectiveUncalled.includes(p.id))
+          .map((p) => p.id)
+      );
 
       const hasMatchEnd = loadedEvents.some((e) => e.type === 'MATCH_END');
       const hasSecondHalfStart = loadedEvents.some((e) => e.type === 'SECOND_HALF_START');
       const hasHalfEnd = loadedEvents.some((e) => e.type === 'HALF_END');
 
       if (hasMatchEnd) {
+        const endSec = Math.min(totalMatchSeconds, calc.currentMatchSecond);
+        phaseRef.current = 'finished';
+        currentPeriodRef.current = 2;
+        isClockRunningRef.current = false;
+        matchSecondRef.current = endSec;
         setPhase('finished');
         setCurrentPeriod(2);
         setIsClockRunning(false);
-        setMatchSecond(calc.currentMatchSecond);
+        setMatchSecond(endSec);
       } else if (hasSecondHalfStart) {
+        const shouldKeepLocalClock =
+          hasLockRef.current &&
+          isClockRunningRef.current &&
+          phaseRef.current === 'live' &&
+          currentPeriodRef.current === 2;
+        const nextSec = calc.isClockRunning
+          ? shouldKeepLocalClock
+            ? Math.max(matchSecondRef.current, calc.currentMatchSecond)
+            : recoverLiveClockSecond(loadedEvents, halfSeconds, totalMatchSeconds, Date.now(), speedMultiplierRef.current)
+          : calc.currentMatchSecond;
+        phaseRef.current = 'live';
+        currentPeriodRef.current = 2;
+        isClockRunningRef.current = calc.isClockRunning;
+        matchSecondRef.current = nextSec;
         setPhase('live');
         setCurrentPeriod(2);
         setIsClockRunning(calc.isClockRunning);
-        setMatchSecond(calc.currentMatchSecond);
+        setMatchSecond(nextSec);
       } else if (hasHalfEnd) {
+        phaseRef.current = 'break';
+        currentPeriodRef.current = 1;
+        isClockRunningRef.current = false;
+        matchSecondRef.current = halfSeconds;
         setPhase('break');
         setCurrentPeriod(1);
         setIsClockRunning(false);
         setMatchSecond(halfSeconds);
       } else {
+        const shouldKeepLocalClock =
+          hasLockRef.current &&
+          isClockRunningRef.current &&
+          phaseRef.current === 'live' &&
+          currentPeriodRef.current === 1;
+        const nextSec = calc.isClockRunning
+          ? shouldKeepLocalClock
+            ? Math.max(matchSecondRef.current, calc.currentMatchSecond)
+            : recoverLiveClockSecond(loadedEvents, halfSeconds, totalMatchSeconds, Date.now(), speedMultiplierRef.current)
+          : calc.currentMatchSecond;
+        phaseRef.current = 'live';
+        currentPeriodRef.current = 1;
+        isClockRunningRef.current = calc.isClockRunning;
+        matchSecondRef.current = nextSec;
         setPhase('live');
         setCurrentPeriod(1);
         setIsClockRunning(calc.isClockRunning);
-        setMatchSecond(calc.currentMatchSecond);
+        setMatchSecond(nextSec);
       }
 
       // Contar goles mareo y rival desde eventos para consistencia multiusuario
       const mareoGoals = loadedEvents.filter((e) => e.type === 'GOAL_MAREO').length;
       const rivalGoals = loadedEvents.filter((e) => e.type === 'GOAL_RIVAL').length;
       if (mareoGoals > 0 || rivalGoals > 0) {
+        scoreMareoRef.current = mareoGoals;
+        scoreRivalRef.current = rivalGoals;
         setScoreMareo(mareoGoals);
         setScoreRival(rivalGoals);
       }
     },
-    [halfSeconds, initialStarters, pitchCapacity, players, uncalled]
+    [halfSeconds, match.records, pitchCapacity, players, totalMatchSeconds]
   );
 
   const tryAcquireLock = (force = false) => {
     const res = acquireMatchLock(match.id, force);
     if (res.success) {
+      hasLockRef.current = true;
       setHasLock(true);
       setLockHolder(null);
     } else {
+      hasLockRef.current = false;
       setHasLock(false);
       setLockHolder(res.holderName || 'otro delegado');
     }
@@ -191,33 +305,44 @@ export function MatchLiveView({
 
   // 1. Inicialización de estado y recuperación de convocatoria previa (records si existen)
   useEffect(() => {
+    lastAppliedEventIdsRef.current = '';
+    periodEndTriggeredRef.current = null;
+
+    const existingRecords = match.records || {};
+    const recoveredUncalled: string[] = [];
+    const recoveredPitch: string[] = [];
+
+    players.forEach((p) => {
+      const rec = existingRecords[p.id];
+      if (rec?.status === 'X') {
+        recoveredUncalled.push(p.id);
+      } else if (rec?.isStarter) {
+        recoveredPitch.push(p.id);
+      }
+    });
+
+    uncalledRef.current = recoveredUncalled;
+    setUncalled(recoveredUncalled);
+
     const initialEvents = getMatchEvents(match.id);
     if (initialEvents.length > 0) {
       applyEventsToState(initialEvents);
     } else {
-      // Si el partido está pendiente, inicializar o recuperar convocatoria guardada en match.records
-      const existingRecords = match.records || {};
-      const recoveredUncalled: string[] = [];
-      const recoveredPitch: string[] = [];
-
-      players.forEach((p) => {
-        const rec = existingRecords[p.id];
-        if (rec?.status === 'X') {
-          recoveredUncalled.push(p.id);
-        } else if (rec?.isStarter) {
-          recoveredPitch.push(p.id);
-        }
-      });
-
       const validPitch = recoveredPitch.slice(0, pitchCapacity);
       setPitchPlayers(validPitch);
-      setUncalled(recoveredUncalled);
       setBench(
         players
           .filter((p) => !validPitch.includes(p.id) && !recoveredUncalled.includes(p.id))
           .map((p) => p.id)
       );
+      phaseRef.current = 'setup';
+      currentPeriodRef.current = 1;
+      isClockRunningRef.current = false;
+      matchSecondRef.current = 0;
       setPhase('setup');
+      setCurrentPeriod(1);
+      setIsClockRunning(false);
+      setMatchSecond(0);
     }
 
     tryAcquireLock(false);
@@ -227,10 +352,11 @@ export function MatchLiveView({
       tryAcquireLock(false);
     }, 12000);
 
-    // Suscripción al store local: SOLO si hay eventos nuevos se aplican (evita deseleccionar en setup)
+    // Suscripción al store local: SOLO aplica si la secuencia de eventos realmente cambió (evita reiniciar el reloj)
     const unsubscribeStore = subscribeToStore(() => {
       const refreshedEvents = getMatchEvents(match.id);
-      if (refreshedEvents.length > 0) {
+      const eventIdsKey = refreshedEvents.map((e) => e.id).join('|');
+      if (refreshedEvents.length > 0 && eventIdsKey !== lastAppliedEventIdsRef.current) {
         applyEventsToState(refreshedEvents);
       }
     });
@@ -238,21 +364,25 @@ export function MatchLiveView({
     return () => {
       clearInterval(heartbeat);
       unsubscribeStore();
-      if (timerRef.current) clearInterval(timerRef.current);
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [match.id]);
 
-  // Sondeo periódico a Supabase SOLO mientras el partido esté en juego o descanso (no en setup para evitar deselecciones)
+  // Sondeo periódico a Supabase SOLO mientras el partido esté en juego o descanso
   useEffect(() => {
     if (phase !== 'live' && phase !== 'break') return;
+    const intervalMs = hasLock ? 6000 : 3000;
 
     const cloudPollInterval = setInterval(() => {
       syncSharedDataFromCloud(team.id).catch(() => {});
-    }, 3000);
+    }, intervalMs);
 
     return () => clearInterval(cloudPollInterval);
-  }, [phase, team.id]);
+  }, [phase, hasLock, team.id]);
 
   // Formateador MM:SS
   const formatTime = (secs: number) => {
@@ -264,37 +394,42 @@ export function MatchLiveView({
 
   // 2. Loop del cronómetro con compensación de Date.now() para resistir bloqueo/suspensión de pantalla
   useEffect(() => {
-    if (isClockRunning && hasLock) {
+    if (isClockRunning && hasLock && phase === 'live') {
       lastTickTimeRef.current = Date.now();
 
       timerRef.current = setInterval(() => {
         const now = Date.now();
-        const deltaRealSeconds = ((now - lastTickTimeRef.current) / 1000) * speedMultiplier;
+        const deltaRealSeconds = ((now - lastTickTimeRef.current) / 1000) * speedMultiplierRef.current;
         lastTickTimeRef.current = now;
 
-        setMatchSecond((prev) => {
-          const limit = currentPeriod === 1 ? halfSeconds : totalMatchSeconds;
-          const next = Math.min(limit, prev + deltaRealSeconds);
+        const limit = currentPeriodRef.current === 1 ? halfSeconds : totalMatchSeconds;
+        const next = Math.min(limit, matchSecondRef.current + deltaRealSeconds);
+        matchSecondRef.current = next;
+        setMatchSecond(next);
 
-          if (next >= limit) {
-            if (currentPeriod === 1) {
-              handleHalfEnd(limit);
-            } else {
-              handleMatchTimeFinished(limit);
-            }
+        if (next >= limit) {
+          if (currentPeriodRef.current === 1 && periodEndTriggeredRef.current !== 1) {
+            periodEndTriggeredRef.current = 1;
+            handleHalfEnd(limit);
+          } else if (currentPeriodRef.current === 2 && periodEndTriggeredRef.current !== 2) {
+            periodEndTriggeredRef.current = 2;
+            handleMatchTimeFinished(limit);
           }
-          return next;
-        });
-      }, 250);
-    } else {
-      if (timerRef.current) clearInterval(timerRef.current);
+        }
+      }, 200);
+    } else if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
     }
 
     return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isClockRunning, currentPeriod, speedMultiplier, hasLock, halfSeconds, totalMatchSeconds]);
+  }, [isClockRunning, currentPeriod, phase, hasLock, halfSeconds, totalMatchSeconds]);
 
   // Guardar en caliente la convocatoria y alineación en match.records durante la previa
   const persistPreMatchSetup = (nextPitch: string[], nextUncalled: string[]) => {
@@ -318,7 +453,11 @@ export function MatchLiveView({
         };
       }
     });
-    updateMatch(match.id, { records: preRecords });
+    try {
+      updateMatch(match.id, { records: preRecords });
+    } catch (err) {
+      console.warn('No se pudo persistir la previa del partido:', err);
+    }
   };
 
   // Alternar titular en pista (Setup previo)
@@ -365,6 +504,7 @@ export function MatchLiveView({
       nextBench = bench.filter((id) => id !== playerId);
     }
 
+    uncalledRef.current = nextUncalled;
     setPitchPlayers(nextPitch);
     setBench(nextBench);
     setUncalled(nextUncalled);
@@ -383,11 +523,23 @@ export function MatchLiveView({
       return;
     }
 
+    if (getMatchEvents(match.id).some((e) => e.type === 'MATCH_START')) {
+      return;
+    }
+
     const selectedStarters = [...pitchPlayers];
+    initialStartersRef.current = selectedStarters;
     setInitialStarters(selectedStarters);
 
     // Guardar pre-registros oficiales con status 'X' para ausentes y 'J' para los que vinieron
-    persistPreMatchSetup(selectedStarters, uncalled);
+    persistPreMatchSetup(selectedStarters, uncalledRef.current);
+
+    periodEndTriggeredRef.current = null;
+    lastTickTimeRef.current = Date.now();
+    matchSecondRef.current = 0;
+    currentPeriodRef.current = 1;
+    isClockRunningRef.current = true;
+    phaseRef.current = 'live';
 
     const ev = appendMatchEvent({
       matchId: match.id,
@@ -398,52 +550,81 @@ export function MatchLiveView({
       comment: 'Inicio del partido',
     });
 
-    setEvents((prev) => [...prev, ev]);
+    setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
     setMatchSecond(0);
     setCurrentPeriod(1);
     setIsClockRunning(true);
     setPhase('live');
     addLog('00:00 · ¡Comienza el partido!');
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
+  };
+
+  // Permite volver a setup si el reloj sigue en 00:00 pausado y sin cambios/goles
+  const canResetToSetup =
+    phase === 'live' &&
+    !isClockRunning &&
+    Math.floor(matchSecond) === 0 &&
+    events.filter((ev) => ev.type !== 'MATCH_START' && ev.type !== 'CLOCK_PAUSE' && ev.type !== 'CLOCK_RESUME').length === 0;
+
+  const handleResetToSetup = () => {
+    clearMatchEvents(match.id);
+    lastAppliedEventIdsRef.current = '';
+    periodEndTriggeredRef.current = null;
+    phaseRef.current = 'setup';
+    isClockRunningRef.current = false;
+    matchSecondRef.current = 0;
+    setPhase('setup');
+    setIsClockRunning(false);
+    setMatchSecond(0);
+    setEvents([]);
+    addLog('↩️ Vuelta a configuración de alineación inicial');
+    flushCloudSync().catch(() => {});
   };
 
   const handleToggleClock = () => {
     if (!hasLock) return;
 
-    if (isClockRunning) {
+    const sec = Math.floor(matchSecondRef.current);
+    if (isClockRunningRef.current) {
       // Pausa del cronómetro (por lesión o tiempo muerto)
-      const sec = Math.floor(matchSecond);
+      isClockRunningRef.current = false;
+      setIsClockRunning(false);
       const ev = appendMatchEvent({
         matchId: match.id,
-        period: currentPeriod,
+        period: currentPeriodRef.current,
         type: 'CLOCK_PAUSE',
         matchSecond: sec,
         comment: 'Pausa del cronómetro',
       });
-      setEvents((prev) => [...prev, ev]);
-      setIsClockRunning(false);
+      setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
       addLog(`${formatTime(sec)} · Reloj pausado`);
     } else {
       // Reanudación del cronómetro
-      const sec = Math.floor(matchSecond);
+      lastTickTimeRef.current = Date.now();
+      isClockRunningRef.current = true;
+      setIsClockRunning(true);
       const ev = appendMatchEvent({
         matchId: match.id,
-        period: currentPeriod,
+        period: currentPeriodRef.current,
         type: 'CLOCK_RESUME',
         matchSecond: sec,
         comment: 'Reanudación del cronómetro',
       });
-      setEvents((prev) => [...prev, ev]);
-      setIsClockRunning(true);
+      setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
       addLog(`${formatTime(sec)} · Reloj en marcha`);
     }
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
   };
 
-  // Pitido de fin de la 1ª parte (25 min Pre C / 20 min Debutantes)
+  // Pitido de fin de la 1ª parte (se detiene automáticamente al descanso)
   const handleHalfEnd = (sec: number) => {
+    if (getMatchEvents(match.id).some((e) => e.type === 'HALF_END')) return;
+    isClockRunningRef.current = false;
+    phaseRef.current = 'break';
+    matchSecondRef.current = sec;
     setIsClockRunning(false);
     setPhase('break');
+    setMatchSecond(sec);
     const ev = appendMatchEvent({
       matchId: match.id,
       period: 1,
@@ -451,9 +632,9 @@ export function MatchLiveView({
       matchSecond: sec,
       comment: 'Fin de la 1ª parte (Descanso)',
     });
-    setEvents((prev) => [...prev, ev]);
-    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte). Los 5 jugadores permanecen en pista y puedes hacer cambios.`);
-    flushCloudSync().catch(() => { });
+    setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
+    addLog(`${formatTime(sec)} · Descanso (Fin 1ª parte). El reloj se ha detenido y puedes hacer cambios.`);
+    flushCloudSync().catch(() => {});
   };
 
   // Pitido de inicio de la 2ª parte: reanudación con los 5 jugadores elegidos
@@ -463,6 +644,14 @@ export function MatchLiveView({
       alert(`Debe haber exactamente ${pitchCapacity} jugadores en pista para iniciar la segunda parte.`);
       return;
     }
+    if (getMatchEvents(match.id).some((e) => e.type === 'SECOND_HALF_START')) return;
+
+    periodEndTriggeredRef.current = null;
+    lastTickTimeRef.current = Date.now();
+    currentPeriodRef.current = 2;
+    phaseRef.current = 'live';
+    matchSecondRef.current = halfSeconds;
+    isClockRunningRef.current = true;
 
     setCurrentPeriod(2);
     setPhase('live');
@@ -477,15 +666,41 @@ export function MatchLiveView({
       comment: 'Inicio de la 2ª parte',
     });
 
-    setEvents((prev) => [...prev, ev]);
+    setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
     addLog(`${formatTime(halfSeconds)} · ¡Comienza la 2ª parte!`);
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
   };
 
-  // Fin reglamentario del partido
+  // Guarda el acta definitiva a partir de la lista de eventos
+  const persistFinishedMatch = (finalEvents: MatchEvent[], finalSec: number) => {
+    const startEv = finalEvents.find((e) => e.type === 'MATCH_START');
+    const trueStarters =
+      startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
+        ? startEv.starterPlayerIds
+        : initialStartersRef.current;
+
+    const finalRecords = buildRecordsFromEvents(finalEvents, trueStarters, finalSec, uncalledRef.current);
+
+    updateMatch(match.id, {
+      scoreMareo: scoreMareoRef.current,
+      scoreRival: scoreRivalRef.current,
+      status: 'finished',
+      records: finalRecords,
+    });
+  };
+
+  // Fin reglamentario del partido: se detiene automáticamente y guarda acta al momento
   const handleMatchTimeFinished = (sec: number) => {
+    const existingEvents = getMatchEvents(match.id);
+    if (existingEvents.some((e) => e.type === 'MATCH_END')) return;
+
+    isClockRunningRef.current = false;
+    phaseRef.current = 'finished';
+    matchSecondRef.current = sec;
     setIsClockRunning(false);
     setPhase('finished');
+    setMatchSecond(sec);
+
     const ev = appendMatchEvent({
       matchId: match.id,
       period: 2,
@@ -493,9 +708,15 @@ export function MatchLiveView({
       matchSecond: sec,
       comment: 'Fin reglamentario del partido',
     });
-    setEvents((prev) => [...prev, ev]);
-    addLog(`${formatTime(sec)} · Fin del partido`);
-    flushCloudSync().catch(() => { });
+    const nextEvents = [...existingEvents, ev];
+    setEvents(nextEvents);
+    try {
+      persistFinishedMatch(nextEvents, sec);
+    } catch (err) {
+      console.error('Error guardando acta al finalizar el tiempo:', err);
+    }
+    addLog(`${formatTime(sec)} · Fin del partido · Acta guardada`);
+    flushCloudSync().catch(() => {});
   };
 
   // Sustitución en 2 toques:
@@ -522,9 +743,9 @@ export function MatchLiveView({
     const outPlayer = players.find((p) => p.id === selectedPitchPlayerId);
     const inPlayer = players.find((p) => p.id === benchPlayerId);
 
-    const currentSec = Math.floor(matchSecond);
-    const isAtBreak = phase === 'break';
-    const periodForSub = isAtBreak ? 2 : currentPeriod;
+    const currentSec = Math.floor(matchSecondRef.current);
+    const isAtBreak = phaseRef.current === 'break';
+    const periodForSub = isAtBreak ? 2 : currentPeriodRef.current;
 
     const ev = appendMatchEvent({
       matchId: match.id,
@@ -538,7 +759,7 @@ export function MatchLiveView({
         : `Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`,
     });
 
-    setEvents((prev) => [...prev, ev]);
+    setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
 
     // Actualizar pista y banquillo preservando ESTRICTAMENTE los 5 jugadores
     setPitchPlayers((prev) => prev.map((id) => (id === selectedPitchPlayerId ? benchPlayerId : id)));
@@ -549,7 +770,7 @@ export function MatchLiveView({
       }: Sale ${outPlayer?.firstName}, entra ${inPlayer?.firstName}`
     );
     setSelectedPitchPlayerId(null);
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
   };
 
   // Gestión de goles
@@ -559,105 +780,86 @@ export function MatchLiveView({
       setIsGoalModalOpen(true);
     } else {
       // Gol rival directo
-      setScoreRival((prev) => prev + 1);
+      const nextScore = scoreRivalRef.current + 1;
+      scoreRivalRef.current = nextScore;
+      setScoreRival(nextScore);
+      const sec = Math.floor(matchSecondRef.current);
       const ev = appendMatchEvent({
         matchId: match.id,
-        period: currentPeriod,
+        period: currentPeriodRef.current,
         type: 'GOAL_RIVAL',
-        matchSecond: Math.floor(matchSecond),
+        matchSecond: sec,
         comment: 'Gol del rival',
       });
-      setEvents((prev) => [...prev, ev]);
-      addLog(`${formatTime(matchSecond)} · Gol del rival (${scoreMareo} - ${scoreRival + 1})`);
-      flushCloudSync().catch(() => { });
+      setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
+      addLog(`${formatTime(sec)} · Gol del rival (${scoreMareoRef.current} - ${nextScore})`);
+      flushCloudSync().catch(() => {});
     }
   };
 
   const handleConfirmMareoGoal = (scorerId?: string) => {
-    setScoreMareo((prev) => prev + 1);
+    const nextScore = scoreMareoRef.current + 1;
+    scoreMareoRef.current = nextScore;
+    setScoreMareo(nextScore);
     const scorer = players.find((p) => p.id === scorerId);
+    const sec = Math.floor(matchSecondRef.current);
 
     const ev = appendMatchEvent({
       matchId: match.id,
-      period: currentPeriod,
+      period: currentPeriodRef.current,
       type: 'GOAL_MAREO',
       goalPlayerId: scorerId,
-      matchSecond: Math.floor(matchSecond),
+      matchSecond: sec,
       comment: scorer ? `Gol de ${scorer.fullName}` : 'Gol de Mareo',
     });
 
-    setEvents((prev) => [...prev, ev]);
+    setEvents((prev) => (prev.some((item) => item.id === ev.id) ? prev : [...prev, ev]));
     addLog(
-      `${formatTime(matchSecond)} · ¡Gol de Mareo! ${scorer ? scorer.firstName : ''} (${scoreMareo + 1} - ${scoreRival})`
+      `${formatTime(sec)} · ¡Gol de Mareo! ${scorer ? scorer.firstName : ''} (${nextScore} - ${scoreRivalRef.current})`
     );
     setIsGoalModalOpen(false);
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
   };
 
   // Finalizar y registrar cómputos en la base de datos
   const handleFinishAndSave = () => {
     if (!hasLock) return;
 
-    let finalEvents = [...events];
+    let finalEvents = getMatchEvents(match.id);
     const hasEndEvent = finalEvents.some((e) => e.type === 'MATCH_END');
-    const finalSec = Math.floor(matchSecond);
+    const finalSec = Math.floor(matchSecondRef.current);
 
     if (!hasEndEvent) {
+      isClockRunningRef.current = false;
+      phaseRef.current = 'finished';
+      setIsClockRunning(false);
+      setPhase('finished');
       const endEv = appendMatchEvent({
         matchId: match.id,
-        period: currentPeriod,
+        period: currentPeriodRef.current,
         type: 'MATCH_END',
         matchSecond: finalSec,
         comment: 'Fin reglamentario del partido',
       });
       finalEvents = [...finalEvents, endEv];
       setEvents(finalEvents);
+      try {
+        persistFinishedMatch(finalEvents, finalSec);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : 'No se pudo guardar el acta del partido');
+        return;
+      }
+    } else if (match.status !== 'finished') {
+      try {
+        persistFinishedMatch(finalEvents, finalSec);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : 'No se pudo guardar el acta del partido');
+        return;
+      }
     }
 
-    // Recuperar los 5 titulares iniciales reales guardados en MATCH_START
-    const startEv = finalEvents.find((e) => e.type === 'MATCH_START');
-    const trueStarters = startEv?.starterPlayerIds && startEv.starterPlayerIds.length > 0
-      ? startEv.starterPlayerIds
-      : initialStarters;
-
-    // Calcular minutaje real exacto de todos los jugadores
-    const calc = calculateMinutesFromEvents(finalEvents, trueStarters, finalSec);
-
-    // Construir records con minutaje verificado y origen 'direct'
-    const finalRecords: Record<string, MatchPlayerRecord> = {};
-    players.forEach((p) => {
-      const isAbsent = uncalled.includes(p.id);
-      if (isAbsent) {
-        // Marcado como ausente / no vino: status 'X', no computa como jugado
-        finalRecords[p.id] = {
-          playerId: p.id,
-          status: 'X',
-          isStarter: false,
-          minutes: 0,
-          source: 'direct',
-        };
-      } else {
-        // Convocado que asistió: status 'J', minutos computados exactos
-        const mins = calc.playerMinutes[p.id] || 0;
-        finalRecords[p.id] = {
-          playerId: p.id,
-          status: 'J',
-          isStarter: trueStarters.includes(p.id),
-          minutes: mins,
-          source: 'direct',
-        };
-      }
-    });
-
-    updateMatch(match.id, {
-      scoreMareo,
-      scoreRival,
-      status: 'finished',
-      records: finalRecords,
-    });
-
     releaseMatchLock(match.id);
-    flushCloudSync().catch(() => { });
+    flushCloudSync().catch(() => {});
     onFinishMatch();
   };
 
@@ -680,6 +882,25 @@ export function MatchLiveView({
         >
           <ChevronLeft className="w-4 h-4" /> Cancelar y volver
         </button>
+
+        {!hasLock && (
+          <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-amber-600" />
+              <span>
+                <b>Control ocupado:</b> Partido gestionado por <b>{lockHolder}</b>.
+              </span>
+            </div>
+            {canControl && (
+              <button
+                onClick={handleTakeControl}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-extrabold rounded-xl shrink-0 text-xs shadow-xs"
+              >
+                Tomar control
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="bg-[var(--card)] p-4 rounded-3xl border border-[var(--line)] shadow-xs space-y-4">
           <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
@@ -1014,10 +1235,14 @@ export function MatchLiveView({
                 <Coffee className="w-3.5 h-3.5" /> Descanso reglamentario (2ª parte preparada)
               </span>
             ) : phase === 'finished' ? (
-              <span className="text-emerald-600 font-extrabold">Partido finalizado</span>
+              <span className="text-emerald-600 font-extrabold">Partido finalizado · Acta guardada</span>
+            ) : currentPeriod === 2 ? (
+              <span>
+                2ª Parte ({formatTime(Math.max(0, matchSecond - halfSeconds))} / {formatTime(halfSeconds)}) · {isClockRunning ? 'En juego (Tiempo corriendo)' : 'Parado'}
+              </span>
             ) : (
               <span>
-                {currentPeriod}ª Parte · {isClockRunning ? 'En juego (Tiempo corriendo)' : 'Parado'}
+                1ª Parte · {isClockRunning ? 'En juego (Tiempo corriendo)' : 'Parado'}
               </span>
             )}
           </div>
@@ -1038,7 +1263,7 @@ export function MatchLiveView({
                 onClick={handleFinishAndSave}
                 className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-md"
               >
-                <Check className="w-5 h-5" /> Guardar resultado y registrar minutos
+                <Check className="w-5 h-5" /> Guardar y ver acta del partido
               </button>
             ) : (
               <>
@@ -1070,6 +1295,18 @@ export function MatchLiveView({
           </div>
         )}
 
+        {/* Botón para corregir alineación si se inició por error (reloj en 00:00 pausado) */}
+        {canResetToSetup && hasLock && (
+          <div className="pt-1 border-t border-[var(--line)]/40">
+            <button
+              onClick={handleResetToSetup}
+              className="w-full py-2 text-xs font-bold rounded-xl border border-amber-400 text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-950/60 flex items-center justify-center gap-1.5 transition-all"
+            >
+              ↩️ Corregir alineación inicial
+            </button>
+          </div>
+        )}
+
         {/* Multiplicador de velocidad para pruebas de campo */}
         <div className="pt-2 border-t border-[var(--line)]/50 flex items-center justify-center gap-2 text-xs text-[var(--mute)]">
           <span className="flex items-center gap-1 font-semibold">
@@ -1078,7 +1315,11 @@ export function MatchLiveView({
           {[1, 30, 120].map((s) => (
             <button
               key={s}
-              onClick={() => setSpeedMultiplier(s)}
+              onClick={() => {
+                lastTickTimeRef.current = Date.now();
+                speedMultiplierRef.current = s;
+                setSpeedMultiplier(s);
+              }}
               className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-colors ${speedMultiplier === s
                 ? 'bg-[var(--ink)] text-[var(--bg)] border-[var(--ink)]'
                 : 'bg-[var(--bg)] text-[var(--mute)] border-[var(--line)]'

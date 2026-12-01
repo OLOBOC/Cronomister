@@ -7,6 +7,7 @@ import {
   AttendanceRecord,
   Match,
   MatchEvent,
+  MatchStatus,
   UserProfile,
   UserRole,
   AppNote,
@@ -18,6 +19,7 @@ import { getInitialSeedData, SEED_USERS } from './seed';
 import { hasPermission, assertPermission, DEFAULT_DELEGATE_PERMISSIONS } from './permissions';
 import { filterAttendanceForTeam } from './attendance';
 import { getLinkedPlayerId } from './statsPolicy';
+import { sortMatchEvents } from './minuteEngine';
 import { supabase } from './supabase';
 
 const STORAGE_KEYS = {
@@ -61,8 +63,9 @@ const CLOUD_STATE_FIELDS: Record<string, keyof TeamCloudState> = {
 let applyingCloudState = false;
 let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let cloudSyncError: string | null = null;
-let cloudSyncInProgress = false;
+let inFlightCloudSync: Promise<void> | null = null;
 let cloudPullInProgress = false;
+let localMutationVersion = 0;
 const pendingCloudKeys = new Set<string>();
 
 interface TeamCloudState {
@@ -154,24 +157,32 @@ function mergeCloudCollection<T>(
   key: string,
   isCurrentTeamRecord: (record: T) => boolean,
   incoming: T[] | undefined
-): void {
-  if (!incoming) return;
+): boolean {
+  if (!incoming) return false;
   const current = getFromStorage<T[]>(key, []);
   const untouched = current.filter((record) => !isCurrentTeamRecord(record));
-  setLocalStorageWithoutCloudSync(key, [...untouched, ...incoming]);
+  const next = [...untouched, ...incoming];
+  if (JSON.stringify(current) === JSON.stringify(next)) return false;
+  setLocalStorageWithoutCloudSync(key, next);
+  return true;
 }
 
 function setLocalStorageWithoutCloudSync<T>(key: string, value: T): void {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
-function applyTeamCloudState(teamId: string, state: TeamCloudState): void {
+function applyTeamCloudState(teamId: string, state: TeamCloudState): boolean {
+  let changed = false;
   const teams = getFromStorage<Team[]>(STORAGE_KEYS.TEAMS, []);
   if (state.team) {
     const index = teams.findIndex((team) => team.id === teamId);
+    const prevSerialized = index === -1 ? '' : JSON.stringify(teams[index]);
     if (index === -1) teams.push(state.team);
     else teams[index] = state.team;
-    setLocalStorageWithoutCloudSync(STORAGE_KEYS.TEAMS, teams);
+    if (prevSerialized !== JSON.stringify(state.team)) {
+      setLocalStorageWithoutCloudSync(STORAGE_KEYS.TEAMS, teams);
+      changed = true;
+    }
   }
 
   const previousPlayerIds = new Set(
@@ -184,26 +195,31 @@ function applyTeamCloudState(teamId: string, state: TeamCloudState): void {
       .filter((item) => item.teamId === teamId)
       .map((item) => item.id)
   );
-  mergeCloudCollection<Player>(STORAGE_KEYS.PLAYERS, (item) => item.teamId === teamId, state.players);
-  mergeCloudCollection<TrainingSession>(STORAGE_KEYS.SESSIONS, (item) => item.teamId === teamId, state.sessions);
+  if (mergeCloudCollection<Player>(STORAGE_KEYS.PLAYERS, (item) => item.teamId === teamId, state.players)) changed = true;
+  if (mergeCloudCollection<TrainingSession>(STORAGE_KEYS.SESSIONS, (item) => item.teamId === teamId, state.sessions)) changed = true;
   const teamPlayerIds = new Set((state.players || []).map((item) => item.id));
-  mergeCloudCollection<AttendanceRecord>(
+  if (mergeCloudCollection<AttendanceRecord>(
     STORAGE_KEYS.ATTENDANCE,
     (item) => teamPlayerIds.has(item.playerId) || previousPlayerIds.has(item.playerId),
     state.attendance
-  );
-  mergeCloudCollection<Match>(STORAGE_KEYS.MATCHES, (item) => item.teamId === teamId, state.matches);
+  )) changed = true;
+  if (mergeCloudCollection<Match>(STORAGE_KEYS.MATCHES, (item) => item.teamId === teamId, state.matches)) changed = true;
   const matchIds = new Set([...previousMatchIds, ...(state.matches || []).map((item) => item.id)]);
-  mergeCloudCollection<MatchEvent>(STORAGE_KEYS.EVENTS, (item) => matchIds.has(item.matchId), state.events);
-  mergeCloudCollection<AppNote>(STORAGE_KEYS.NOTES, (item) => item.teamId === teamId, state.notes);
+  if (mergeCloudCollection<MatchEvent>(STORAGE_KEYS.EVENTS, (item) => matchIds.has(item.matchId), state.events)) changed = true;
+  if (mergeCloudCollection<AppNote>(STORAGE_KEYS.NOTES, (item) => item.teamId === teamId, state.notes)) changed = true;
 
   if (state.activityLogs) {
     const logs = getFromStorage<ActivityLogEntry[]>(STORAGE_KEYS.ACTIVITY_LOGS, []);
     const otherTeamLogs = logs.filter((log) => log.teamId !== teamId);
     const merged = new Map<string, ActivityLogEntry>();
     [...otherTeamLogs, ...state.activityLogs].forEach((log) => merged.set(log.id, log));
-    setLocalStorageWithoutCloudSync(STORAGE_KEYS.ACTIVITY_LOGS, Array.from(merged.values()));
+    const nextLogs = Array.from(merged.values());
+    if (JSON.stringify(logs) !== JSON.stringify(nextLogs)) {
+      setLocalStorageWithoutCloudSync(STORAGE_KEYS.ACTIVITY_LOGS, nextLogs);
+      changed = true;
+    }
   }
+  return changed;
 }
 
 async function saveTeamCloudState(teamId: string, keys?: string[]): Promise<void> {
@@ -239,31 +255,43 @@ async function persistLocalTeamStates(keys: string[]): Promise<void> {
   await Promise.all(teamIds.map((teamId) => saveTeamCloudState(teamId, keys)));
 }
 
-export function flushCloudSync(): Promise<void> {
+export async function flushCloudSync(): Promise<void> {
   if (cloudSyncTimer) {
     clearTimeout(cloudSyncTimer);
     cloudSyncTimer = null;
   }
-  const changedKeys = Array.from(pendingCloudKeys);
-  if (changedKeys.length === 0) return Promise.resolve();
-  pendingCloudKeys.clear();
-  cloudSyncInProgress = true;
-  return persistLocalTeamStates(changedKeys)
-    .then(() => {
-      if (cloudSyncError) {
-        cloudSyncError = null;
+  if (inFlightCloudSync) {
+    await inFlightCloudSync.catch(() => {});
+  }
+  while (pendingCloudKeys.size > 0) {
+    const changedKeys = Array.from(pendingCloudKeys);
+    pendingCloudKeys.clear();
+    const syncPromise = persistLocalTeamStates(changedKeys)
+      .then(() => {
+        if (cloudSyncError) {
+          cloudSyncError = null;
+          notify();
+        }
+      })
+      .catch((error: unknown) => {
+        changedKeys.forEach((key) => pendingCloudKeys.add(key));
+        cloudSyncError = error instanceof Error ? error.message : 'Error al guardar cambios en Supabase';
+        console.error('[CloudSync] No se pudieron guardar los cambios compartidos:', error);
         notify();
-      }
-    })
-    .catch((error: unknown) => {
-      changedKeys.forEach((key) => pendingCloudKeys.add(key));
-      cloudSyncError = error instanceof Error ? error.message : 'Error al guardar cambios en Supabase';
-      console.error('[CloudSync] No se pudieron guardar los cambios compartidos:', error);
-      notify();
-    })
-    .finally(() => {
-      cloudSyncInProgress = false;
-    });
+        throw error;
+      })
+      .finally(() => {
+        if (inFlightCloudSync === syncPromise) {
+          inFlightCloudSync = null;
+        }
+      });
+    inFlightCloudSync = syncPromise;
+    try {
+      await syncPromise;
+    } catch {
+      break;
+    }
+  }
 }
 
 function scheduleCloudSync(key: string): void {
@@ -291,6 +319,9 @@ function setToStorage<T>(key: string, value: T): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    if (CLOUD_DATA_KEYS.has(key) && !applyingCloudState) {
+      localMutationVersion += 1;
+    }
     notify();
     if (CLOUD_DATA_KEYS.has(key)) scheduleCloudSync(key);
   } catch (err) {
@@ -304,7 +335,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v13_asuncion_f_score';
+  const STORE_VERSION = 'cronomister_v14_match_fixes_and_test_match';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -363,11 +394,12 @@ export function initStore() {
         const seedIndex = mergedMatches.findIndex((m) => m.id === pm.id);
         if (seedIndex !== -1) {
           const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 9;
-          if (!isPrecOldSeed && Object.keys(pm.records || {}).length > 0) {
-            mergedMatches[seedIndex].records = pm.records;
-            mergedMatches[seedIndex].status = pm.status;
-            mergedMatches[seedIndex].scoreMareo = pm.scoreMareo;
-            mergedMatches[seedIndex].scoreRival = pm.scoreRival;
+          if (!isPrecOldSeed) {
+            mergedMatches[seedIndex] = {
+              ...mergedMatches[seedIndex],
+              ...pm,
+              records: pm.records && Object.keys(pm.records).length > 0 ? pm.records : mergedMatches[seedIndex].records,
+            };
           }
         } else if (!pm.id.startsWith('m-prec-') && !pm.id.startsWith('m-deba-')) {
           mergedMatches.push(pm);
@@ -658,16 +690,26 @@ export async function syncCurrentUserPermissions(): Promise<void> {
 export async function syncSharedDataFromCloud(teamId?: string): Promise<void> {
   if (typeof window === 'undefined' || !supabase) return;
   if (cloudPullInProgress) return;
-  if (cloudSyncTimer || pendingCloudKeys.size > 0) {
+  if (cloudSyncTimer || pendingCloudKeys.size > 0 || inFlightCloudSync) {
     await flushCloudSync().catch(() => {});
   }
+  // Si todavía hay cambios pendientes sin poder subirse, no sobrescribir los datos locales con una lectura antigua
+  if (pendingCloudKeys.size > 0 || inFlightCloudSync) return;
+
   cloudPullInProgress = true;
+  let hadChanges = false;
+  const mutationVersionBeforePull = localMutationVersion;
   try {
     const query = teamId ? `?teamId=${encodeURIComponent(teamId)}` : '';
     const response = await fetch(`/api/shared-data${query}`, { headers: await getCloudAuthHeaders() });
     const data = await response.json();
     if (!response.ok || !data.success || !Array.isArray(data.states)) {
       throw new Error(data.error || 'No se pudieron cargar los datos compartidos');
+    }
+
+    // Si hubo una mutación local mientras el GET estaba en curso, no pisar el estado local reciente
+    if (localMutationVersion !== mutationVersionBeforePull || pendingCloudKeys.size > 0 || inFlightCloudSync) {
+      return;
     }
 
     const localTeams = getFromStorage<Team[]>(STORAGE_KEYS.TEAMS, []);
@@ -688,27 +730,33 @@ export async function syncSharedDataFromCloud(teamId?: string): Promise<void> {
 
     applyingCloudState = true;
     try {
-      states.forEach((state, teamId) => applyTeamCloudState(teamId, state));
+      states.forEach((state, tid) => {
+        if (applyTeamCloudState(tid, state)) {
+          hadChanges = true;
+        }
+      });
     } finally {
       applyingCloudState = false;
     }
-    notify();
 
     if (getCurrentUser().role === 'admin') {
-      for (const teamId of teamIdsToInitialize) {
-        if (!states.has(teamId) && localTeams.some((team) => team.id === teamId)) {
-          await saveTeamCloudState(teamId);
+      for (const tid of teamIdsToInitialize) {
+        if (!states.has(tid) && localTeams.some((team) => team.id === tid)) {
+          await saveTeamCloudState(tid);
         }
       }
     }
-    cloudSyncError = null;
+    if (cloudSyncError) {
+      cloudSyncError = null;
+      hadChanges = true;
+    }
   } catch (error: unknown) {
     cloudSyncError = error instanceof Error ? error.message : 'Error al cargar los datos compartidos';
-    notify();
+    hadChanges = true;
     throw error;
   } finally {
     cloudPullInProgress = false;
-    notify();
+    if (hadChanges) notify();
   }
 }
 
@@ -1290,11 +1338,10 @@ export function addMatch(
   teamId?: string
 ): Match {
   const user = getCurrentUser();
-  if (user.role !== 'admin') {
-    throw new Error('Solo el entrenador principal (admin) puede programar nuevos partidos');
-  }
-
   const targetTeam = teamId || getCurrentTeamId();
+  if (user.role !== 'admin') {
+    assertPermission(user, targetTeam, 'control_match', 'programar nuevos partidos');
+  }
   const all = getFromStorage<Match[]>(STORAGE_KEYS.MATCHES, []);
 
   const newMatch: Match = {
@@ -1333,8 +1380,20 @@ export function updateMatch(
   if (idx === -1) return false;
 
   const currentMatch = all[idx];
-  if (currentMatch.status === 'finished' && (updates.scoreMareo !== undefined || updates.scoreRival !== undefined)) {
-    assertPermission(user, currentMatch.teamId, 'edit_past_data', 'modificar el resultado de un partido finalizado');
+  const modifiesActa =
+    updates.scoreMareo !== undefined ||
+    updates.scoreRival !== undefined ||
+    updates.records !== undefined ||
+    (updates.status !== undefined && updates.status !== currentMatch.status);
+
+  if (currentMatch.status === 'finished' && modifiesActa) {
+    assertPermission(user, currentMatch.teamId, 'edit_past_data', 'modificar el acta de un partido finalizado');
+  } else if (updates.records !== undefined || updates.status !== undefined) {
+    const canControl = hasPermission(user, currentMatch.teamId, 'control_match');
+    const canConvocatoria = hasPermission(user, currentMatch.teamId, 'edit_convocatoria');
+    if (!canControl && !canConvocatoria) {
+      assertPermission(user, currentMatch.teamId, 'control_match', 'modificar datos del partido');
+    }
   }
 
   const previousState = {
@@ -1401,6 +1460,135 @@ export function deleteMatch(matchId: string): boolean {
     matchToDelete.teamId
   );
 
+  return true;
+}
+
+export function saveMatchManualActa(
+  matchId: string,
+  payload: {
+    status: MatchStatus;
+    scoreMareo: number | null;
+    scoreRival: number | null;
+    records: Record<string, { status: 'J' | 'X'; isStarter: boolean; minutes: number }>;
+  }
+): Match | null {
+  const user = getCurrentUser();
+  const all = getFromStorage<Match[]>(STORAGE_KEYS.MATCHES, []);
+  const idx = all.findIndex((m) => m.id === matchId);
+  if (idx === -1) return null;
+
+  const currentMatch = all[idx];
+  const canControl = hasPermission(user, currentMatch.teamId, 'control_match');
+  const canConvocatoria = hasPermission(user, currentMatch.teamId, 'edit_convocatoria');
+  if (!canControl && !canConvocatoria) {
+    assertPermission(user, currentMatch.teamId, 'edit_convocatoria', 'editar acta y minutos manuales');
+  }
+  if (currentMatch.status === 'finished') {
+    assertPermission(user, currentMatch.teamId, 'edit_past_data', 'modificar actas de partidos finalizados');
+  }
+
+  const normalizedRecords: Record<string, MatchPlayerRecord> = { ...(currentMatch.records || {}) };
+  let hasAnyMinutes = false;
+  Object.entries(payload.records).forEach(([playerId, rec]) => {
+    const minutes = rec.status === 'J' ? Math.max(0, Math.round(rec.minutes || 0)) : 0;
+    if (rec.status === 'J' && minutes > 0) hasAnyMinutes = true;
+    normalizedRecords[playerId] = {
+      playerId,
+      status: rec.status,
+      isStarter: rec.status === 'J' ? Boolean(rec.isStarter) : false,
+      minutes,
+      source: 'manual',
+    };
+  });
+
+  const hasScore = payload.scoreMareo !== null && payload.scoreRival !== null;
+  const effectiveStatus: MatchStatus =
+    hasAnyMinutes || hasScore ? 'finished' : payload.status;
+
+  const previousState = {
+    status: currentMatch.status,
+    scoreMareo: currentMatch.scoreMareo,
+    scoreRival: currentMatch.scoreRival,
+    records: currentMatch.records,
+  };
+
+  const updated: Match = {
+    ...currentMatch,
+    status: effectiveStatus,
+    records: normalizedRecords,
+  };
+  if (effectiveStatus === 'finished' && hasScore) {
+    updated.scoreMareo = payload.scoreMareo ?? 0;
+    updated.scoreRival = payload.scoreRival ?? 0;
+  } else {
+    delete updated.scoreMareo;
+    delete updated.scoreRival;
+  }
+
+  all[idx] = updated;
+  setToStorage(STORAGE_KEYS.MATCHES, all);
+
+  logActivity(
+    'ACTUALIZACION_ACTA_MANUAL',
+    `Acta manual guardada para J${currentMatch.round} vs ${currentMatch.rival} (${effectiveStatus})`,
+    JSON.stringify(previousState),
+    JSON.stringify({
+      status: updated.status,
+      scoreMareo: updated.scoreMareo,
+      scoreRival: updated.scoreRival,
+      recordsCount: Object.keys(updated.records).length,
+    }),
+    currentMatch.teamId
+  );
+
+  return updated;
+}
+
+export function clearMatchEvents(matchId: string): void {
+  const user = getCurrentUser();
+  const match = getMatchById(matchId);
+  const teamId = match ? match.teamId : getCurrentTeamId();
+  assertPermission(user, teamId, 'control_match', 'reiniciar eventos del partido');
+  const all = getFromStorage<MatchEvent[]>(STORAGE_KEYS.EVENTS, []);
+  const filtered = all.filter((e) => e.matchId !== matchId);
+  if (filtered.length !== all.length) {
+    setToStorage(STORAGE_KEYS.EVENTS, filtered);
+  }
+}
+
+export function resetMatchToScheduled(matchId: string): boolean {
+  const user = getCurrentUser();
+  const all = getFromStorage<Match[]>(STORAGE_KEYS.MATCHES, []);
+  const idx = all.findIndex((m) => m.id === matchId);
+  if (idx === -1) return false;
+  const target = all[idx];
+  assertPermission(user, target.teamId, 'control_match', 'reiniciar partido');
+  if (target.status === 'finished') {
+    assertPermission(user, target.teamId, 'edit_past_data', 'reiniciar partido finalizado');
+  }
+
+  const resetMatch: Match = {
+    ...target,
+    status: 'scheduled',
+    records: {},
+    lockedByUserId: null,
+    lockedByUserName: null,
+    lockedAt: null,
+  };
+  delete resetMatch.scoreMareo;
+  delete resetMatch.scoreRival;
+
+  all[idx] = resetMatch;
+  setToStorage(STORAGE_KEYS.MATCHES, all);
+  clearMatchEvents(matchId);
+
+  logActivity(
+    'REINICIO_PARTIDO',
+    `Partido reiniciado a pendiente: J${target.round} vs ${target.rival}`,
+    JSON.stringify({ status: target.status, scoreMareo: target.scoreMareo, scoreRival: target.scoreRival }),
+    JSON.stringify({ status: 'scheduled' }),
+    target.teamId
+  );
   return true;
 }
 
@@ -1491,7 +1679,7 @@ export function releaseMatchLock(matchId: string) {
 // Eventos de cronómetro
 export function getMatchEvents(matchId: string): MatchEvent[] {
   const all = getFromStorage<MatchEvent[]>(STORAGE_KEYS.EVENTS, []);
-  return all.filter((e) => e.matchId === matchId).sort((a, b) => a.matchSecond - b.matchSecond);
+  return sortMatchEvents(all.filter((e) => e.matchId === matchId));
 }
 
 export function appendMatchEvent(event: Omit<MatchEvent, 'id' | 'realTimestamp' | 'createdBy'>): MatchEvent {

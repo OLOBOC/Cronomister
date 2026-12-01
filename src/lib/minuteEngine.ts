@@ -15,6 +15,67 @@ export interface CalculationResult {
   isClockRunning: boolean;
 }
 
+const EVENT_SORT_PRIORITY: Record<MatchEvent['type'], number> = {
+  MATCH_START: 0,
+  CLOCK_PAUSE: 1,
+  CLOCK_RESUME: 2,
+  HALF_END: 3,
+  SUBSTITUTION: 4,
+  SECOND_HALF_START: 5,
+  GOAL_MAREO: 6,
+  GOAL_RIVAL: 7,
+  MATCH_END: 8,
+};
+
+export function sortMatchEvents(events: MatchEvent[]): MatchEvent[] {
+  return [...events].sort((a, b) => {
+    if (a.matchSecond !== b.matchSecond) return a.matchSecond - b.matchSecond;
+    if (a.realTimestamp && b.realTimestamp && a.realTimestamp !== b.realTimestamp) {
+      return a.realTimestamp.localeCompare(b.realTimestamp);
+    }
+    return (EVENT_SORT_PRIORITY[a.type] ?? 99) - (EVENT_SORT_PRIORITY[b.type] ?? 99);
+  });
+}
+
+/**
+ * Calcula el segundo actual de reloj cuando el cronómetro está en marcha,
+ * compensando suspensiones/bloqueos de pantalla mediante realTimestamp.
+ */
+export function recoverLiveClockSecond(
+  events: MatchEvent[],
+  halfSeconds: number,
+  totalMatchSeconds: number,
+  nowMs = Date.now(),
+  speedMultiplier = 1
+): number {
+  const sorted = sortMatchEvents(events);
+  const calc = calculateMinutesFromEvents(sorted);
+
+  if (sorted.some((e) => e.type === 'MATCH_END')) {
+    return Math.min(totalMatchSeconds, calc.currentMatchSecond);
+  }
+  const hasSecondHalfStart = sorted.some((e) => e.type === 'SECOND_HALF_START');
+  const hasHalfEnd = sorted.some((e) => e.type === 'HALF_END');
+  if (hasHalfEnd && !hasSecondHalfStart) {
+    return halfSeconds;
+  }
+  if (!calc.isClockRunning) {
+    return calc.currentMatchSecond;
+  }
+
+  const lastStartEv = [...sorted]
+    .reverse()
+    .find((e) => e.type === 'MATCH_START' || e.type === 'CLOCK_RESUME' || e.type === 'SECOND_HALF_START');
+  if (!lastStartEv) return calc.currentMatchSecond;
+
+  const startMs = new Date(lastStartEv.realTimestamp).getTime();
+  const elapsedSec = Number.isFinite(startMs)
+    ? Math.max(0, (nowMs - startMs) / 1000) * speedMultiplier
+    : 0;
+  const limit = hasSecondHalfStart ? totalMatchSeconds : halfSeconds;
+  return Math.min(limit, Math.max(calc.currentMatchSecond, lastStartEv.matchSecond + elapsedSec));
+}
+
 /**
  * Motor de cálculo de minutaje efectivo basado en eventos.
  * Procesa la secuencia ordenada de eventos inmutables.
@@ -24,7 +85,7 @@ export function calculateMinutesFromEvents(
   starters: string[] = [],
   currentSecond?: number
 ): CalculationResult {
-  const sortedEvents = [...events].sort((a, b) => a.matchSecond - b.matchSecond);
+  const sortedEvents = sortMatchEvents(events);
 
   const playerSeconds: Record<string, number> = {};
   const activeEntrySecond: Record<string, number> = {};

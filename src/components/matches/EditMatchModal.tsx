@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { Match, Team, MatchType, MatchStatus } from '@/types';
 import { X, Trophy, Medal, Users2, Trash2, Save, Calendar, ShieldAlert, Clock } from 'lucide-react';
-import { updateMatch, deleteMatch } from '@/lib/storage';
+import { updateMatch, deleteMatch, flushCloudSync } from '@/lib/storage';
 
 interface EditMatchModalProps {
   isOpen: boolean;
@@ -64,6 +64,7 @@ export function EditMatchModal({
         halfDurationMinutes: matchHalfDuration !== '' ? Number(matchHalfDuration) : undefined,
       });
 
+      flushCloudSync().catch(() => {});
       onSaved();
       onClose();
     } catch (err: unknown) {
@@ -80,6 +81,7 @@ export function EditMatchModal({
 
     try {
       deleteMatch(match.id);
+      flushCloudSync().catch(() => {});
       if (onDeleted) onDeleted();
       else onSaved();
       onClose();

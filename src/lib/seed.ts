@@ -322,6 +322,22 @@ export function getInitialSeedData() {
     createdAt: '2026-11-01T10:00:00Z',
   });
 
+  // Partido de Prueba para validar cronómetro en directo, cambios, descanso y acta manual
+  matchesPrec.push({
+    id: 'm-prec-prueba',
+    teamId: 'team-prec',
+    round: 1,
+    date: '2026-12-01',
+    rival: 'de prueba',
+    isHome: true,
+    matchType: 'friendly',
+    halfDurationMinutes: 2,
+    status: 'scheduled',
+    generalNote: 'Partido de prueba para validar titulares, cronómetro, cambios, descanso automático y acta manual.',
+    records: {},
+    createdAt: '2026-12-01T09:00:00Z',
+  });
+
   // --- CALENDARIO OFICIAL COMPLETO DE DEBUTANTES A (de debuA.txt) ---
   // ESCUELA FÚTBOL MAREO NACIDOS 2021 "A"
   const rawDebuAMatches: Array<{
