@@ -306,38 +306,7 @@ export function getInitialSeedData() {
     };
   });
 
-  // Partido de Torneo para Pre C
-  matchesPrec.push({
-    id: 'm-prec-torneo-1',
-    teamId: 'team-prec',
-    round: 1,
-    date: '2026-12-27',
-    rival: 'Real Oviedo Prebenjamín',
-    isHome: false,
-    matchType: 'tournament',
-    tournamentName: 'Torneo Solidario de Navidad Mareo',
-    status: 'scheduled',
-    generalNote: 'Fase eliminatoria del torneo navideño',
-    records: {},
-    createdAt: '2026-11-01T10:00:00Z',
-  });
-
-  // Partido de Prueba para validar cronómetro en directo, cambios, descanso y acta manual (2x25 min oficial Pre C)
-  matchesPrec.push({
-    id: 'm-prec-prueba',
-    teamId: 'team-prec',
-    round: 1,
-    date: '2026-12-01',
-    rival: 'de prueba',
-    isHome: true,
-    matchType: 'friendly',
-    status: 'scheduled',
-    generalNote: 'Partido de prueba para validar titulares, cronómetro, cambios, descanso automático y acta manual.',
-    records: {},
-    createdAt: '2026-12-01T09:00:00Z',
-  });
-
-  // --- CALENDARIO OFICIAL COMPLETO DE DEBUTANTES A (de debuA.txt) ---
+  // --- CALENDARIO OFICIAL COMPLETO DEL PRE C (30 JORNADAS de prec.txt) ---
   // ESCUELA FÚTBOL MAREO NACIDOS 2021 "A"
   const rawDebuAMatches: Array<{
     round: number;
@@ -368,22 +337,6 @@ export function getInitialSeedData() {
     records: {},
     createdAt: `${m.date}T10:00:00Z`,
   }));
-
-  // Partido de Torneo para Debutantes A
-  matchesDebuA.push({
-    id: 'm-deba-torneo-1',
-    teamId: 'team-deba',
-    round: 1,
-    date: '2027-01-03',
-    rival: 'Sporting Biberón',
-    isHome: true,
-    matchType: 'tournament',
-    tournamentName: 'Mareo Cup Debutantes 2021',
-    status: 'scheduled',
-    generalNote: 'Partido de exhibición en campos de Mareo',
-    records: {},
-    createdAt: '2026-11-01T10:00:00Z',
-  });
 
   const matches = [...matchesPrec, ...matchesDebuA];
 

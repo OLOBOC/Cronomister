@@ -184,22 +184,21 @@ describe('Gestión y edición de partidos y jugadores', () => {
     expect(asuncionF?.records['p-11']?.status).toBe('X');
   });
 
-  it('incluye el partido "de prueba" (2x25 min oficial Pre C), permite editar su acta manualmente y reiniciarlo', () => {
-    const prueba = getMatches('team-prec').find((m) => m.id === 'm-prec-prueba');
-    expect(prueba).toBeDefined();
-    expect(prueba?.rival).toBe('de prueba');
-    expect(prueba?.matchType).toBe('friendly');
-    expect(prueba?.halfDurationMinutes).toBeUndefined();
-    expect(prueba?.status).toBe('scheduled');
+  it('permite crear un partido nuevo, editar su acta manualmente y reiniciarlo sin partidos seed de prueba ni torneos', () => {
+    const precMatches = getMatches('team-prec');
+    expect(precMatches.find((m) => m.id === 'm-prec-prueba')).toBeUndefined();
+    expect(precMatches.find((m) => m.id === 'm-prec-torneo-1')).toBeUndefined();
+    expect(getMatches('team-deba').find((m) => m.id === 'm-deba-torneo-1')).toBeUndefined();
 
-    // Simular guardado manual de acta (incluso dejando estado inicial scheduled, debe pasar a finished al tener minutos)
-    const saved = saveMatchManualActa('m-prec-prueba', {
+    // Usar un partido pendiente (ej. m-prec-10) para probar acta manual y reinicio
+    const targetId = 'm-prec-10';
+    const saved = saveMatchManualActa(targetId, {
       status: 'scheduled',
       scoreMareo: 4,
       scoreRival: 2,
       records: {
-        'p-1': { status: 'J', isStarter: true, minutes: 4 },
-        'p-2': { status: 'J', isStarter: true, minutes: 4 },
+        'p-1': { status: 'J', isStarter: true, minutes: 50 },
+        'p-2': { status: 'J', isStarter: true, minutes: 50 },
         'p-7': { status: 'X', isStarter: false, minutes: 0 },
       },
     });
@@ -207,65 +206,65 @@ describe('Gestión y edición de partidos y jugadores', () => {
     expect(saved?.status).toBe('finished');
     expect(saved?.scoreMareo).toBe(4);
     expect(saved?.scoreRival).toBe(2);
-    expect(saved?.records['p-1']?.minutes).toBe(4);
+    expect(saved?.records['p-1']?.minutes).toBe(50);
     expect(saved?.records['p-1']?.source).toBe('manual');
     expect(saved?.records['p-7']?.status).toBe('X');
 
     // Modificar acta ya finalizada (debe persistir inmediatamente)
-    const updated = saveMatchManualActa('m-prec-prueba', {
+    const updated = saveMatchManualActa(targetId, {
       status: 'finished',
       scoreMareo: 5,
       scoreRival: 3,
       records: {
-        'p-1': { status: 'J', isStarter: true, minutes: 3 },
-        'p-2': { status: 'J', isStarter: true, minutes: 4 },
+        'p-1': { status: 'J', isStarter: true, minutes: 45 },
+        'p-2': { status: 'J', isStarter: true, minutes: 50 },
       },
     });
     expect(updated?.scoreMareo).toBe(5);
     expect(updated?.scoreRival).toBe(3);
 
-    const reloaded = getMatchById('m-prec-prueba');
+    const reloaded = getMatchById(targetId);
     expect(reloaded?.scoreMareo).toBe(5);
     expect(reloaded?.scoreRival).toBe(3);
-    expect(reloaded?.records['p-1']?.minutes).toBe(3);
+    expect(reloaded?.records['p-1']?.minutes).toBe(45);
 
     // Registrar evento de prueba y verificar que resetMatchToScheduled lo limpia todo
     appendMatchEvent({
-      matchId: 'm-prec-prueba',
+      matchId: targetId,
       period: 1,
       type: 'MATCH_START',
       starterPlayerIds: ['p-1', 'p-2', 'p-3', 'p-4', 'p-5'],
       matchSecond: 0,
       comment: 'Inicio prueba',
     });
-    expect(getMatchEvents('m-prec-prueba').length).toBe(1);
+    expect(getMatchEvents(targetId).length).toBe(1);
 
-    expect(resetMatchToScheduled('m-prec-prueba')).toBe(true);
-    const reset = getMatchById('m-prec-prueba');
+    expect(resetMatchToScheduled(targetId)).toBe(true);
+    const reset = getMatchById(targetId);
     expect(reset?.status).toBe('scheduled');
     expect(reset?.scoreMareo).toBeUndefined();
     expect(reset?.records).toEqual({});
-    expect(getMatchEvents('m-prec-prueba').length).toBe(0);
+    expect(getMatchEvents(targetId).length).toBe(0);
   });
 
   it('impide a un delegado sin edit_past_data modificar el acta de un partido finalizado', () => {
-    saveMatchManualActa('m-prec-prueba', {
+    saveMatchManualActa('m-prec-10', {
       status: 'finished',
       scoreMareo: 2,
       scoreRival: 1,
       records: {
-        'p-1': { status: 'J', isStarter: true, minutes: 4 },
+        'p-1': { status: 'J', isStarter: true, minutes: 50 },
       },
     });
 
     setCurrentUser('user-delegate-1');
     expect(() =>
-      saveMatchManualActa('m-prec-prueba', {
+      saveMatchManualActa('m-prec-10', {
         status: 'finished',
         scoreMareo: 9,
         scoreRival: 0,
         records: {
-          'p-1': { status: 'J', isStarter: true, minutes: 4 },
+          'p-1': { status: 'J', isStarter: true, minutes: 50 },
         },
       })
     ).toThrowError(/Acceso denegado/);

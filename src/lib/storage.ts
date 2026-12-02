@@ -335,7 +335,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v15_prec_test_match_25min';
+  const STORE_VERSION = 'cronomister_v16_remove_seed_test_and_tournaments';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -395,15 +395,11 @@ export function initStore() {
         if (seedIndex !== -1) {
           const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 9;
           if (!isPrecOldSeed) {
-            const merged = {
+            mergedMatches[seedIndex] = {
               ...mergedMatches[seedIndex],
               ...pm,
               records: pm.records && Object.keys(pm.records).length > 0 ? pm.records : mergedMatches[seedIndex].records,
             };
-            if (merged.id === 'm-prec-prueba' && merged.halfDurationMinutes === 2) {
-              delete merged.halfDurationMinutes;
-            }
-            mergedMatches[seedIndex] = merged;
           }
         } else if (!pm.id.startsWith('m-prec-') && !pm.id.startsWith('m-deba-')) {
           mergedMatches.push(pm);
@@ -559,28 +555,29 @@ export function initStore() {
     console.warn('[initStore] Error sincronizando J9 Asunción F:', err);
   }
 
-  // Asegurar que el partido de prueba use la duración oficial de Pre C (25 min/parte) y no 2 min
+  // Eliminar partido de prueba y torneos de ejemplo iniciales (el usuario puede crear/editar/borrar libremente los suyos)
   try {
+    const deprecatedSeedIds = new Set(['m-prec-prueba', 'm-prec-torneo-1', 'm-deba-torneo-1']);
     const rawMatches = localStorage.getItem(STORAGE_KEYS.MATCHES);
     if (rawMatches) {
       const currentMatches: Match[] = JSON.parse(rawMatches);
-      let matchFixed = false;
-      const fixed = currentMatches.map((m) => {
-        if (m.id === 'm-prec-prueba' && m.halfDurationMinutes === 2) {
-          matchFixed = true;
-          const rest = { ...m };
-          delete rest.halfDurationMinutes;
-          return rest;
-        }
-        return m;
-      });
-      if (matchFixed) {
-        localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(fixed));
+      const filtered = currentMatches.filter((m) => !deprecatedSeedIds.has(m.id));
+      if (filtered.length !== currentMatches.length) {
+        localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(filtered));
         scheduleCloudSync(STORAGE_KEYS.MATCHES);
       }
     }
+    const rawEvents = localStorage.getItem(STORAGE_KEYS.EVENTS);
+    if (rawEvents) {
+      const currentEvents: MatchEvent[] = JSON.parse(rawEvents);
+      const filteredEvents = currentEvents.filter((e) => !deprecatedSeedIds.has(e.matchId));
+      if (filteredEvents.length !== currentEvents.length) {
+        localStorage.setItem(STORAGE_KEYS.EVENTS, JSON.stringify(filteredEvents));
+        scheduleCloudSync(STORAGE_KEYS.EVENTS);
+      }
+    }
   } catch (err) {
-    console.warn('[initStore] Error actualizando duración del partido de prueba:', err);
+    console.warn('[initStore] Error limpiando partidos de prueba y torneos seed:', err);
   }
 
   // Escuchar cambios de otras pestañas
