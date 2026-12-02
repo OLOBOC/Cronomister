@@ -13,7 +13,6 @@ SET state = jsonb_set(
         'rival', 'de prueba',
         'isHome', true,
         'matchType', 'friendly',
-        'halfDurationMinutes', 2,
         'status', 'scheduled',
         'generalNote', 'Partido de prueba para validar titulares, cronómetro, cambios, descanso automático y acta manual.',
         'records', '{}'::jsonb,

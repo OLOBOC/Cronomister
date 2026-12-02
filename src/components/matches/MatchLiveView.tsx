@@ -9,7 +9,6 @@ import {
   Lock,
   Check,
   ChevronLeft,
-  FastForward,
   Trophy,
   Coffee,
   AlertCircle,
@@ -72,7 +71,6 @@ export function MatchLiveView({
   const [currentPeriod, setCurrentPeriod] = useState<1 | 2>(1);
   const [isClockRunning, setIsClockRunning] = useState(false);
   const [matchSecond, setMatchSecond] = useState(0);
-  const [speedMultiplier, setSpeedMultiplier] = useState<number>(1);
 
   // Marcador
   const [scoreMareo, setScoreMareo] = useState(match.scoreMareo ?? 0);
@@ -94,7 +92,7 @@ export function MatchLiveView({
   const currentPeriodRef = useRef<1 | 2>(currentPeriod);
   const isClockRunningRef = useRef<boolean>(isClockRunning);
   const matchSecondRef = useRef<number>(matchSecond);
-  const speedMultiplierRef = useRef<number>(speedMultiplier);
+  const speedMultiplierRef = useRef<number>(1);
   const hasLockRef = useRef<boolean>(hasLock);
   const initialStartersRef = useRef<string[]>(initialStarters);
   const uncalledRef = useRef<string[]>(uncalled);
@@ -106,7 +104,6 @@ export function MatchLiveView({
   phaseRef.current = phase;
   currentPeriodRef.current = currentPeriod;
   isClockRunningRef.current = isClockRunning;
-  speedMultiplierRef.current = speedMultiplier;
   hasLockRef.current = hasLock;
   initialStartersRef.current = initialStarters;
   uncalledRef.current = uncalled;
@@ -1307,27 +1304,9 @@ export function MatchLiveView({
           </div>
         )}
 
-        {/* Multiplicador de velocidad para pruebas de campo */}
-        <div className="pt-2 border-t border-[var(--line)]/50 flex items-center justify-center gap-2 text-xs text-[var(--mute)]">
-          <span className="flex items-center gap-1 font-semibold">
-            <FastForward className="w-3.5 h-3.5" /> Modo test:
-          </span>
-          {[1, 30, 120].map((s) => (
-            <button
-              key={s}
-              onClick={() => {
-                lastTickTimeRef.current = Date.now();
-                speedMultiplierRef.current = s;
-                setSpeedMultiplier(s);
-              }}
-              className={`px-2 py-0.5 rounded-lg text-xs font-bold border transition-colors ${speedMultiplier === s
-                ? 'bg-[var(--ink)] text-[var(--bg)] border-[var(--ink)]'
-                : 'bg-[var(--bg)] text-[var(--mute)] border-[var(--line)]'
-                }`}
-            >
-              x{s}
-            </button>
-          ))}
+        {/* Duración reglamentaria del partido */}
+        <div className="pt-2 border-t border-[var(--line)]/50 flex items-center justify-center text-[11px] font-semibold text-[var(--mute)]">
+          Formato oficial: 2 partes de {getMatchHalfDuration(match, team)} min ({getMatchHalfDuration(match, team) * 2} min totales)
         </div>
       </div>
 

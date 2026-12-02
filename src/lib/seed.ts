@@ -322,7 +322,7 @@ export function getInitialSeedData() {
     createdAt: '2026-11-01T10:00:00Z',
   });
 
-  // Partido de Prueba para validar cronómetro en directo, cambios, descanso y acta manual
+  // Partido de Prueba para validar cronómetro en directo, cambios, descanso y acta manual (2x25 min oficial Pre C)
   matchesPrec.push({
     id: 'm-prec-prueba',
     teamId: 'team-prec',
@@ -331,7 +331,6 @@ export function getInitialSeedData() {
     rival: 'de prueba',
     isHome: true,
     matchType: 'friendly',
-    halfDurationMinutes: 2,
     status: 'scheduled',
     generalNote: 'Partido de prueba para validar titulares, cronómetro, cambios, descanso automático y acta manual.',
     records: {},

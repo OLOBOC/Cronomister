@@ -335,7 +335,7 @@ function setToStorage<T>(key: string, value: T): void {
 export function initStore() {
   if (typeof window === 'undefined') return;
 
-  const STORE_VERSION = 'cronomister_v14_match_fixes_and_test_match';
+  const STORE_VERSION = 'cronomister_v15_prec_test_match_25min';
   const currentVersion = localStorage.getItem('cronomister_store_version');
 
   const existingTeams = localStorage.getItem(STORAGE_KEYS.TEAMS);
@@ -395,11 +395,15 @@ export function initStore() {
         if (seedIndex !== -1) {
           const isPrecOldSeed = pm.id.startsWith('m-prec-') && Number(pm.id.replace('m-prec-', '')) <= 9;
           if (!isPrecOldSeed) {
-            mergedMatches[seedIndex] = {
+            const merged = {
               ...mergedMatches[seedIndex],
               ...pm,
               records: pm.records && Object.keys(pm.records).length > 0 ? pm.records : mergedMatches[seedIndex].records,
             };
+            if (merged.id === 'm-prec-prueba' && merged.halfDurationMinutes === 2) {
+              delete merged.halfDurationMinutes;
+            }
+            mergedMatches[seedIndex] = merged;
           }
         } else if (!pm.id.startsWith('m-prec-') && !pm.id.startsWith('m-deba-')) {
           mergedMatches.push(pm);
@@ -553,6 +557,30 @@ export function initStore() {
     }
   } catch (err) {
     console.warn('[initStore] Error sincronizando J9 Asunción F:', err);
+  }
+
+  // Asegurar que el partido de prueba use la duración oficial de Pre C (25 min/parte) y no 2 min
+  try {
+    const rawMatches = localStorage.getItem(STORAGE_KEYS.MATCHES);
+    if (rawMatches) {
+      const currentMatches: Match[] = JSON.parse(rawMatches);
+      let matchFixed = false;
+      const fixed = currentMatches.map((m) => {
+        if (m.id === 'm-prec-prueba' && m.halfDurationMinutes === 2) {
+          matchFixed = true;
+          const rest = { ...m };
+          delete rest.halfDurationMinutes;
+          return rest;
+        }
+        return m;
+      });
+      if (matchFixed) {
+        localStorage.setItem(STORAGE_KEYS.MATCHES, JSON.stringify(fixed));
+        scheduleCloudSync(STORAGE_KEYS.MATCHES);
+      }
+    }
+  } catch (err) {
+    console.warn('[initStore] Error actualizando duración del partido de prueba:', err);
   }
 
   // Escuchar cambios de otras pestañas

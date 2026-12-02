@@ -184,12 +184,12 @@ describe('Gestión y edición de partidos y jugadores', () => {
     expect(asuncionF?.records['p-11']?.status).toBe('X');
   });
 
-  it('incluye el partido "de prueba" (2x2 min), permite editar su acta manualmente y reiniciarlo', () => {
+  it('incluye el partido "de prueba" (2x25 min oficial Pre C), permite editar su acta manualmente y reiniciarlo', () => {
     const prueba = getMatches('team-prec').find((m) => m.id === 'm-prec-prueba');
     expect(prueba).toBeDefined();
     expect(prueba?.rival).toBe('de prueba');
     expect(prueba?.matchType).toBe('friendly');
-    expect(prueba?.halfDurationMinutes).toBe(2);
+    expect(prueba?.halfDurationMinutes).toBeUndefined();
     expect(prueba?.status).toBe('scheduled');
 
     // Simular guardado manual de acta (incluso dejando estado inicial scheduled, debe pasar a finished al tener minutos)
